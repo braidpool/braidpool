@@ -275,6 +275,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stratum_config = StratumServerConfig {
         audit_mode: args.audit,
         audit_miner_difficulty: args.miner_difficulty,
+        network_name: network,
         max_downstream_connections: args.max_downstream_connections,
         ..Default::default()
     };
