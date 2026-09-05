@@ -43,19 +43,8 @@ impl Decodable for TimeVec {
         let len = u64::consensus_decode(r)?;
         let mut vec = Vec::with_capacity(len as usize);
         for _ in 0..len {
-<<<<<<< HEAD
-            let time_u32 = u32::consensus_decode(r)?;
-            let time = Time::from_consensus(time_u32).map_err(|_| {
-                Error::from(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid parent bead timestamp in TimeVec",
-                ))
-            })?;
-            vec.push(time);
-=======
             let micros = u64::consensus_decode(r)?;
             vec.push(MicrosecondTimestamp::from_micros(micros));
->>>>>>> f2214f39 (feat(micro-timestamps): introduce MicrosecondTimestamp and switch metadata to microseconds)
         }
         Ok(TimeVec(vec))
     }
@@ -166,18 +155,12 @@ impl Decodable for CommittedMetadata {
         let transaction_ids = TxIdVec::consensus_decode(r)?;
         let parents = Vec::<BeadHash>::consensus_decode(r)?;
         let parent_bead_timestamps = TimeVec::consensus_decode(r)?;
-<<<<<<< HEAD
         let payout_address = decode_bounded_string(
             r,
             MAX_PAYOUT_ADDRESS_LEN,
             "payout_address is longer than any address format",
         )?;
-        let start_timestamp = Time::from_consensus(u32::consensus_decode(r)?).map_err(|_| {
-            Error::from(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid start_timestamp in CommittedMetadata",
-            ))
-        })?;
+        let start_timestamp = MicrosecondTimestamp::consensus_decode(r)?;
         let comm_pub_key =
             PublicKey::from_slice(&Vec::<u8>::consensus_decode(r)?).map_err(|_| {
                 Error::from(io::Error::new(
@@ -192,14 +175,6 @@ impl Decodable for CommittedMetadata {
             MAX_MINER_IP_LEN,
             "miner_ip is longer than an address and port",
         )?;
-=======
-        let payout_address = String::consensus_decode(r)?;
-        let start_timestamp = MicrosecondTimestamp::consensus_decode(r)?;
-        let comm_pub_key = PublicKey::from_slice(&Vec::<u8>::consensus_decode(r).unwrap()).unwrap();
-        let min_target = CompactTarget::consensus_decode(r).unwrap();
-        let weak_target = CompactTarget::consensus_decode(r).unwrap();
-        let miner_ip = String::consensus_decode(r)?;
->>>>>>> f2214f39 (feat(micro-timestamps): introduce MicrosecondTimestamp and switch metadata to microseconds)
         Ok(CommittedMetadata {
             transaction_ids,
             parents,
