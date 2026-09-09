@@ -15,6 +15,12 @@ export default function AdvancedChart({
     <MultiLineChart
       data={data}
       xAxisKey="timestamp"
+      series={[{ dataKey: 'value', label: yLabel, color: lineColor }]}
+      unit={unit}
+      title={title}
+      description={description}
+      headerRight={headerRight}
+      downloadFileName={downloadFileName}
       xAxisType="number"
       xAxisScale="time"
       xAxisDomain={['auto', 'auto']}
@@ -25,13 +31,7 @@ export default function AdvancedChart({
           second: '2-digit',
         })
       }
-      series={[{ dataKey: 'value', label: yLabel, color: lineColor }]}
-      title={title}
-      description={description}
-      headerRight={headerRight}
-      downloadFileName={downloadFileName}
       height={300}
-      unit={unit}
       tooltipLabelFormatter={(timestamp) =>
         new Date(Number(timestamp)).toLocaleTimeString([], {
           hour: '2-digit',
