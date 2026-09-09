@@ -1,4 +1,4 @@
-import { AdvancedchartProps } from './lib/Types';
+import type { AdvancedchartProps } from './lib/Types';
 import MultiLineChart from '../common/charts/MultiLineChart';
 
 export default function AdvancedChart({
@@ -15,14 +15,6 @@ export default function AdvancedChart({
     <MultiLineChart
       data={data}
       xAxisKey="timestamp"
-      series={[
-        { dataKey: 'value', label: yLabel ?? 'Value', color: lineColor },
-      ]}
-      unit={unit}
-      title={title}
-      description={description}
-      headerRight={headerRight}
-      downloadFileName={downloadFileName}
       xAxisType="number"
       xAxisScale="time"
       xAxisDomain={['auto', 'auto']}
@@ -33,6 +25,13 @@ export default function AdvancedChart({
           second: '2-digit',
         })
       }
+      series={[{ dataKey: 'value', label: yLabel, color: lineColor }]}
+      title={title}
+      description={description}
+      headerRight={headerRight}
+      downloadFileName={downloadFileName}
+      height={300}
+      unit={unit}
       tooltipLabelFormatter={(timestamp) =>
         new Date(Number(timestamp)).toLocaleTimeString([], {
           hour: '2-digit',
@@ -40,7 +39,10 @@ export default function AdvancedChart({
           second: '2-digit',
         })
       }
-      tooltipValueFormatter={(value) => `${Number(value).toFixed(2)} ${unit}`}
+      tooltipValueFormatter={(value) =>
+        `${Number(value).toFixed(2)} ${unit}`
+      }
+      showLegend={false}
     />
   );
 }

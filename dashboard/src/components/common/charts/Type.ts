@@ -5,9 +5,9 @@ export type BarChartProps = {
   dataKey: string;
   label?: string;
   color?: string;
-  title?: React.ReactNode;
-  description?: React.ReactNode;
-  headerRight?: React.ReactNode;
+  title?: ReactNode;
+  description?: ReactNode;
+  headerRight?: ReactNode;
   downloadFileName?: string;
   height?: number;
   yAxisTickFormatter?: (value: number) => string;
@@ -35,9 +35,9 @@ export type MultiLineChartProps = {
   data: unknown[];
   xAxisKey: string;
   series: Series[];
-  title?: React.ReactNode;
-  description?: React.ReactNode;
-  headerRight?: React.ReactNode;
+  title?: ReactNode;
+  description?: ReactNode;
+  headerRight?: ReactNode;
   downloadFileName?: string;
   height?: number;
   unit?: string;
