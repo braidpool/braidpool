@@ -1,5 +1,6 @@
 pub mod decay;
 pub mod fixed;
+pub mod payout;
 pub mod score;
 pub mod settle;
 pub mod state;
