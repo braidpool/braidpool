@@ -22,6 +22,8 @@ import {
   animateLinkDirection,
 } from './BraidPoolDAGUtils';
 import { WEBSOCKET_URLS } from '../../URLs';
+import BeadTooltip from './BeadTooltip';
+import { shortenHash, useCopyToClipboard } from '../BeadsTab/lib/Utils';
 import {
   NODE_RADIUS,
   COLORS,
@@ -35,8 +37,6 @@ import {
   LINK_COLOR,
   NODE_STROKE_COLOR,
 } from './Constants';
-import BeadTooltip from './BeadTooltip';
-import { shortenHash, useCopyToClipboard } from '../BeadsTab/lib/Utils';
 
 const formatBeadTimestamp = (timestamp?: number | null): string => {
   if (timestamp == null || !Number.isFinite(timestamp)) return 'N/A';
@@ -1252,7 +1252,7 @@ const GraphVisualization: React.FC = () => {
                             className="break-all font-mono text-sm text-slate-100"
                             title={bead.hash}
                           >
-                            {shortenHash(bead.hash, 16, 8)}
+                            {bead.hash.slice(0, 16)}...{bead.hash.slice(-8)}
                           </span>
                           <button
                             type="button"
