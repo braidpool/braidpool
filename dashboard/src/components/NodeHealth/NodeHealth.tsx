@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import ContextualError from '../common/ContextualError';
+import { ContextualErrorSeverity } from '../common/ContextualError';
 import Peers from './Peers';
 import NetworkPanel from './Network';
 import MempoolPanel from './Mempool';
 import BandwidthPanel from './Bandwidth';
+import DiagnosticsPanel from './DiagnosticsPanel';
 import { InfoRow } from './InfoRow';
 import { TABS, useIsSmallScreen } from './Utils';
 import { shortenHash, useCopyToClipboard } from '../BeadsTab/lib/Utils';
@@ -28,10 +29,19 @@ import {
   MempoolInfo,
   NetTotals,
   BandwidthHistoryPoint,
+  NodeDiagnosticLog,
 } from './Types';
 
+const MAX_CLIENT_LOGS = 50;
+
 const NodeHealth: React.FC = () => {
-  const [activeTab, setActiveTab] = useState('blockchain');
+  const highlightedErrorId =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('errorId')
+      : null;
+  const [activeTab, setActiveTab] = useState(
+    highlightedErrorId ? 'logs' : 'blockchain'
+  );
   const [blockchainInfo, setBlockchainInfo] = useState<BlockchainInfo | null>(
     null
   );
@@ -42,7 +52,12 @@ const NodeHealth: React.FC = () => {
   const [lastUpdated, setLastUpdated] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [errorSeverity, setErrorSeverity] =
+    useState<ContextualErrorSeverity>('error');
+  const [errorLine, setErrorLine] = useState<string | undefined>(undefined);
+  const [errorHint, setErrorHint] = useState<string | undefined>(undefined);
   const [errorDetails, setErrorDetails] = useState<unknown>(null);
+  const [diagnosticLogs, setDiagnosticLogs] = useState<NodeDiagnosticLog[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [bandwidthHistory, setBandwidthHistory] = useState<
     BandwidthHistoryPoint[]
@@ -52,6 +67,10 @@ const NodeHealth: React.FC = () => {
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const isSmallScreen = useIsSmallScreen();
   const { copied, copy } = useCopyToClipboard();
+
+  const appendClientLog = (entry: NodeDiagnosticLog) => {
+    setDiagnosticLogs((prev) => [entry, ...prev].slice(0, MAX_CLIENT_LOGS));
+  };
 
   useEffect(() => {
     let isMounted = true;
@@ -75,14 +94,32 @@ const NodeHealth: React.FC = () => {
           console.error('WebSocket error:', err);
         }
         setLoading(false);
-        setError('WebSocket connection failed');
-        setErrorDetails({
+        const line = `Could not connect to WebSocket at ${WEBSOCKET_URLS.MAIN_WEBSOCKET}.`;
+        const hint =
+          'Start the dashboard API server (dashboard/api/server.js) to view live node health.';
+        const raw = {
           component: 'NodeHealth',
           endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
           eventType: err.type,
           readyState: ws.readyState,
           reconnectAttempts,
           maxReconnectAttempts,
+        };
+        setError('Backend offline');
+        setErrorSeverity('warning');
+        setErrorLine(line);
+        setErrorHint(hint);
+        setErrorDetails(raw);
+        appendClientLog({
+          id: `ws-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          severity: 'warning',
+          category: 'connection',
+          method: 'WebSocket',
+          message: 'Backend offline',
+          errorLine: line,
+          hint,
+          raw,
         });
       };
 
@@ -90,6 +127,63 @@ const NodeHealth: React.FC = () => {
         if (!isMounted) return;
         try {
           const message = JSON.parse(event.data);
+          if (message.type === 'node_health_error') {
+            const payload = message.data || {};
+            const activeErr: NodeDiagnosticLog | null = payload.error || null;
+            if (Array.isArray(payload.logs)) {
+              setDiagnosticLogs(payload.logs);
+            } else if (activeErr) {
+              appendClientLog(activeErr);
+            }
+            if (activeErr) {
+              setError(activeErr.message);
+              setErrorSeverity(activeErr.severity || 'error');
+              setErrorLine(activeErr.errorLine);
+              setErrorHint(activeErr.hint);
+              setErrorDetails(activeErr.raw || activeErr);
+            }
+            setLoading(false);
+            return;
+          }
+
+          if (message.type === 'error') {
+            if (typeof message.data === 'object' && message.data?.source) {
+              return;
+            }
+            const msg =
+              typeof message.message === 'string'
+                ? message.message
+                : typeof message.data === 'string'
+                  ? message.data
+                  : message.data?.message || 'Node RPC error';
+            const line = `Backend reported: ${msg}`;
+            const hint =
+              'Check the dashboard API server logs and Bitcoin/Braidpool node status.';
+            const raw = {
+              component: 'NodeHealth',
+              endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
+              payload: message,
+            };
+            setError(msg);
+            setErrorSeverity('error');
+            setErrorLine(line);
+            setErrorHint(hint);
+            setErrorDetails(raw);
+            appendClientLog({
+              id: `msg-${Date.now()}`,
+              timestamp: new Date().toISOString(),
+              severity: 'error',
+              category: 'rpc',
+              method: 'WebSocket',
+              message: msg,
+              errorLine: line,
+              hint,
+              raw,
+            });
+            setLoading(false);
+            return;
+          }
+
           if (message.type === 'node_health_data') {
             const data = message.data;
             setBlockchainInfo(data.blockchainInfo);
@@ -100,6 +194,8 @@ const NodeHealth: React.FC = () => {
             setLastUpdated(new Date(data.lastUpdated).toLocaleTimeString());
             setLoading(false);
             setError(null);
+            setErrorLine(undefined);
+            setErrorHint(undefined);
             setErrorDetails(null);
             setBandwidthHistory((prevHistory) => {
               const timestamp = new Date(data.lastUpdated).getTime();
@@ -184,27 +280,93 @@ const NodeHealth: React.FC = () => {
     };
   }, []);
 
-  if (error) {
-    return (
-      <div className="min-h-auto bg-[#1e1e1e] text-white flex items-center justify-center">
-        <ContextualError message={error} details={errorDetails} />
-      </div>
-    );
+  const hasNodeData = Boolean(
+    blockchainInfo && networkInfo && mempoolInfo && netTotals
+  );
+
+  // Derive live warnings from node state when node data is available
+  const liveConditions: NodeDiagnosticLog[] = [];
+  if (networkInfo?.warnings && networkInfo.warnings.trim().length > 0) {
+    liveConditions.push({
+      id: 'live-network-warning',
+      timestamp: new Date().toISOString(),
+      severity: 'warning',
+      category: 'node_warning',
+      method: 'getnetworkinfo',
+      message: 'Node network warning',
+      errorLine: networkInfo.warnings,
+      hint: 'Check Bitcoin Core / Braidpool node debug logs for details.',
+      raw: { warnings: networkInfo.warnings },
+    });
+  }
+  if (networkInfo && networkInfo.connections === 0) {
+    liveConditions.push({
+      id: 'live-no-peers',
+      timestamp: new Date().toISOString(),
+      severity: 'warning',
+      category: 'peers',
+      method: 'getnetworkinfo',
+      message: 'No connected peers',
+      errorLine: 'Node currently has 0 active peer connections.',
+      hint: 'Check network connectivity, firewall rules, and peer configuration.',
+      raw: { connections: networkInfo.connections },
+    });
+  }
+  if (blockchainInfo && blockchainInfo.headers > blockchainInfo.blocks) {
+    liveConditions.push({
+      id: 'live-sync-lag',
+      timestamp: new Date().toISOString(),
+      severity: 'warning',
+      category: 'sync',
+      method: 'getblockchaininfo',
+      message: 'Node syncing behind chain tip',
+      errorLine: `Blocks ${blockchainInfo.blocks.toLocaleString()} / Headers ${blockchainInfo.headers.toLocaleString()}.`,
+      hint: 'Wait for Initial Block Download / sync to catch up to the latest header.',
+      raw: {
+        blocks: blockchainInfo.blocks,
+        headers: blockchainInfo.headers,
+        verificationprogress: blockchainInfo.verificationprogress,
+      },
+    });
   }
 
-  if (
-    loading ||
-    !blockchainInfo ||
-    !networkInfo ||
-    !mempoolInfo ||
-    !netTotals
-  ) {
+  const totalLogCount = liveConditions.length + diagnosticLogs.length;
+
+  if (!hasNodeData && !error && diagnosticLogs.length === 0 && loading) {
     return (
       <div className="flex items-center justify-center h-full w-full">
         <div className="flex flex-col items-center">
           <Loader className="h-8 w-8 text-[#0077B6] animate-spin" />
           <p className="mt-4 text-[#0077B6]">Loading...</p>
         </div>
+      </div>
+    );
+  }
+
+  if (!hasNodeData) {
+    return (
+      <div className="bg-[#1e1e1e] px-4 sm:px-6 py-6 space-y-6">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h1 className="text-2xl font-bold text-white tracking-tight">
+              Node Health Dashboard
+            </h1>
+            <p className="text-sm text-gray-400 mt-1">
+              {wsConnected
+                ? diagnosticLogs.length > 0
+                  ? 'Node RPC unavailable — showing recorded diagnostics'
+                  : 'Waiting for node RPC metrics...'
+                : 'Backend connection unavailable — showing recorded diagnostics'}
+            </p>
+          </div>
+        </div>
+
+        <DiagnosticsPanel
+          logs={diagnosticLogs}
+          liveConditions={liveConditions}
+          highlightedErrorId={highlightedErrorId}
+          onClearLogs={() => setDiagnosticLogs([])}
+        />
       </div>
     );
   }
@@ -218,9 +380,10 @@ const NodeHealth: React.FC = () => {
     verificationprogress,
     difficulty,
     pruned,
-  } = blockchainInfo;
+  } = blockchainInfo!;
 
-  const syncPercentage = ((blocks / headers) * 100).toFixed(2);
+  const syncPercentage =
+    headers > 0 ? ((blocks / headers) * 100).toFixed(2) : '0.00';
 
   return (
     <div className="bg-[#1e1e1e] px-4 sm:px-6 py-6">
@@ -231,9 +394,11 @@ const NodeHealth: React.FC = () => {
             Node Health Dashboard
           </h1>
         </div>
-        <div className="flex items-center gap-1.5 text-sm text-gray-500">
-          <Clock className="w-3.5 h-3.5" />
-          <span>Last updated: {lastUpdated}</span>
+        <div className="flex flex-col items-end gap-2">
+          <div className="flex items-center gap-1.5 text-sm text-gray-500">
+            <Clock className="w-3.5 h-3.5" />
+            <span>Last updated: {lastUpdated}</span>
+          </div>
         </div>
       </div>
 
@@ -348,10 +513,15 @@ const NodeHealth: React.FC = () => {
           {TABS.map((tab) => (
             <button
               key={tab.value}
-              className={`px-3 pb-2 pt-1 border-b-2 -mb-px ${activeTab === tab.value ? 'text-white border-blue-500' : 'text-gray-500 cursor-pointer border-transparent hover:text-gray-300'}`}
+              className={`px-3 pb-2 pt-1 border-b-2 -mb-px flex items-center gap-1.5 ${activeTab === tab.value ? 'text-white border-blue-500' : 'text-gray-500 cursor-pointer border-transparent hover:text-gray-300'}`}
               onClick={() => setActiveTab(tab.value)}
             >
-              {tab.label}
+              <span>{tab.label}</span>
+              {tab.value === 'logs' && totalLogCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-xs bg-[#d4a017]/20 text-[#f3d27a]">
+                  {totalLogCount}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -440,6 +610,14 @@ const NodeHealth: React.FC = () => {
               <BandwidthPanel bandwidthHistory={bandwidthHistory} />
             </div>
           </div>
+        )}
+        {activeTab === 'logs' && (
+          <DiagnosticsPanel
+            logs={diagnosticLogs}
+            liveConditions={liveConditions}
+            highlightedErrorId={highlightedErrorId}
+            onClearLogs={() => setDiagnosticLogs([])}
+          />
         )}
       </div>
     </div>

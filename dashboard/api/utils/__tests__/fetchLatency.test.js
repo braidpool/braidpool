@@ -112,13 +112,16 @@ describe('fetchLatencyData', () => {
   });
 
   it('should log errors when RPC call fails', async () => {
-    rpcWithEnv.mockRejectedValue(new Error('RPC crashed'));
+    const onError = jest.fn();
+    const rpcErr = new Error('RPC crashed');
+    rpcWithEnv.mockRejectedValue(rpcErr);
 
-    await fetchLatencyData(mockWSS);
+    await fetchLatencyData(mockWSS, { onError });
 
     expect(console.error).toHaveBeenCalledWith(
       '[LatencyStats] Error:',
       'RPC crashed'
     );
+    expect(onError).toHaveBeenCalledWith(rpcErr);
   });
 });

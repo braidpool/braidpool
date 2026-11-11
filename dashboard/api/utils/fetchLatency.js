@@ -1,6 +1,6 @@
 import { rpcWithEnv } from './rpcWithEnv.js';
 
-export async function fetchLatencyData(wss) {
+export async function fetchLatencyData(wss, { onError, onSuccess } = {}) {
   try {
     const peers = await rpcWithEnv({
       method: 'getpeerinfo',
@@ -33,6 +33,7 @@ export async function fetchLatencyData(wss) {
           client.send(JSON.stringify(payload));
         }
       });
+      onSuccess?.();
       return;
     }
 
@@ -58,7 +59,9 @@ export async function fetchLatencyData(wss) {
         client.send(JSON.stringify(payload));
       }
     });
+    onSuccess?.();
   } catch (err) {
     console.error('[LatencyStats] Error:', err.message);
+    onError?.(err);
   }
 }

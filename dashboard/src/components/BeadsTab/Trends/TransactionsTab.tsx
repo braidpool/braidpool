@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import ContextualError from '../../common/ContextualError';
+import { Clock } from 'lucide-react';
+import ContextualError, {
+  ContextualErrorSeverity,
+} from '../../common/ContextualError';
 import AdvancedChart from '../AdvancedChart';
 import AnimatedStatCard from '../AnimatedStatCard';
 import {
@@ -23,26 +26,50 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [errorDetails, setErrorDetails] = useState<unknown>(null);
+  const [errorLine, setErrorLine] = useState<string | undefined>(undefined);
+  const [errorSeverity, setErrorSeverity] =
+    useState<ContextualErrorSeverity>('error');
+  const [errorHint, setErrorHint] = useState<string | undefined>(undefined);
+  const [errorId, setErrorId] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const hasConnectedRef = useRef(false);
+
+  const clearErrorState = () => {
+    setError(null);
+    setErrorDetails(null);
+    setErrorLine(undefined);
+    setErrorSeverity('error');
+    setErrorHint(undefined);
+    setErrorId(null);
+  };
 
   useEffect(() => {
+    hasConnectedRef.current = false;
     const ws = new WebSocket(WEBSOCKET_URLS.MAIN_WEBSOCKET);
     let isMounted = true;
     wsRef.current = ws;
 
     ws.onopen = () => {
       if (!isMounted) return;
+      hasConnectedRef.current = true;
       setIsConnected(true);
       setIsLoading(false);
-      setError(null);
-      setErrorDetails(null);
+      clearErrorState();
     };
 
     ws.onerror = (error) => {
       setIsConnected(false);
       setIsLoading(false);
-      setError('WebSocket connection error');
+      setError('Backend offline');
+      setErrorSeverity('warning');
+      setErrorLine(
+        `Could not connect to WebSocket at ${WEBSOCKET_URLS.MAIN_WEBSOCKET}.`
+      );
+      setErrorHint(
+        'Start the dashboard API server to view transaction statistics.'
+      );
       setErrorDetails({
         component: 'TransactionsTab',
         endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
@@ -59,7 +86,32 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
         const parsed = JSON.parse(event.data);
 
         if (parsed.type === 'error') {
-          setError(parsed.data?.message || 'Unknown error');
+          if (
+            typeof parsed.data === 'object' &&
+            parsed.data?.source &&
+            parsed.data.source !== 'block_details'
+          ) {
+            return;
+          }
+          const rawMsg =
+            typeof parsed.data === 'string'
+              ? parsed.data
+              : parsed.data?.message || 'Unknown error';
+          const shortTitle =
+            (typeof parsed.data === 'object' && parsed.data?.title) ||
+            (rawMsg.includes(': ') ? rawMsg.split(': ')[0] : rawMsg);
+          const id =
+            typeof parsed.data === 'object' && parsed.data?.id
+              ? parsed.data.id
+              : null;
+          setError(shortTitle);
+          setErrorSeverity('error');
+          setErrorLine(rawMsg);
+          setErrorHint(
+            (typeof parsed.data === 'object' && parsed.data?.hint) ||
+              'Check the dashboard API server logs and node connection.'
+          );
+          setErrorId(id);
           setErrorDetails({
             component: 'TransactionsTab',
             endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
@@ -104,12 +156,15 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
             avgTxSize: parsed.data.avgTxSize || 0,
             averagingWindow: parsed.data.averagingWindow || 0,
           });
-          setError(null);
-          setErrorDetails(null);
+          setLastUpdated(new Date().toLocaleTimeString());
+          clearErrorState();
         }
       } catch (e) {
         setIsLoading(false);
         setError('Failed to parse data');
+        setErrorSeverity('error');
+        setErrorLine('Received malformed JSON from the WebSocket stream.');
+        setErrorHint('Check the dashboard API output for invalid payloads.');
         setErrorDetails({
           component: 'TransactionsTab',
           endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
@@ -119,10 +174,28 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
         console.error('[TransactionsTab] WebSocket message parse error:', e);
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (event?: CloseEvent) => {
       if (!isMounted) return;
       console.log('WebSocket disconnected');
       setIsConnected(false);
+      if (hasConnectedRef.current) {
+        setError('Connection lost');
+        setErrorSeverity('warning');
+        setErrorLine(
+          `WebSocket closed (code ${event?.code ?? 1006}: ${event?.reason || 'Connection closed'}).`
+        );
+        setErrorHint(
+          'Restart the dashboard API server to resume transaction updates.'
+        );
+        setErrorDetails({
+          component: 'TransactionsTab',
+          endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
+          eventType: 'close',
+          code: event?.code,
+          reason: event?.reason || 'Connection closed',
+          timeRange,
+        });
+      }
     };
 
     return () => {
@@ -143,7 +216,33 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
 
   return (
     <div className="space-y-4 ">
-      {error && <ContextualError message={error} details={errorDetails} />}
+      {(lastUpdated || error) && (
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          {lastUpdated && (
+            <div className="flex items-center gap-1.5 text-xs text-gray-500">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Last updated: {lastUpdated}</span>
+            </div>
+          )}
+          {error && (
+            <ContextualError
+              compact
+              align="right"
+              showNodeHealthLink={errorSeverity === 'error' && Boolean(errorId)}
+              nodeHealthHref={
+                errorId
+                  ? `/node-health?errorId=${encodeURIComponent(errorId)}`
+                  : '/node-health'
+              }
+              severity={errorSeverity}
+              message={error}
+              errorLine={errorLine}
+              hint={errorHint}
+              details={errorDetails}
+            />
+          )}
+        </div>
+      )}
       <div>
         <AdvancedChart
           data={chartData.slice(-10)}

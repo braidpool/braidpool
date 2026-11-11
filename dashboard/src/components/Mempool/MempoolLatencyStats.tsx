@@ -1,4 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
+import ContextualError, {
+  ContextualErrorSeverity,
+} from '../common/ContextualError';
 import colors from '../../theme/colors';
 import AnimatedStatCard from '../BeadsTab/AnimatedStatCard';
 import {
@@ -21,11 +24,12 @@ import {
 } from './Types';
 import { currencyLabels, currencyColors } from './Constants';
 import { WEBSOCKET_URLS } from '@/URLs';
-import { Loader, Download } from 'lucide-react';
+import { Clock, Loader, Download } from 'lucide-react';
 import { downloadSvgFromContainer } from '../../utils/downloadSvg';
 
 const MempoolLatencyStats = () => {
   const wsRef = useRef<WebSocket | null>(null);
+  const hasConnectedRef = useRef(false);
 
   const [mempoolData, setMempoolData] = useState<MempoolData | null>(null);
   const [selectedView, setSelectedView] = useState<
@@ -35,8 +39,25 @@ const MempoolLatencyStats = () => {
     []
   );
   const [wsConnected, setWsConnected] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<unknown>(null);
+  const [errorLine, setErrorLine] = useState<string | undefined>(undefined);
+  const [errorSeverity, setErrorSeverity] =
+    useState<ContextualErrorSeverity>('error');
+  const [errorHint, setErrorHint] = useState<string | undefined>(undefined);
+  const [errorId, setErrorId] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const feeDistChartRef = useRef<HTMLDivElement | null>(null);
   const blockFeeChartRef = useRef<HTMLDivElement | null>(null);
+
+  const clearErrorState = () => {
+    setError(null);
+    setErrorDetails(null);
+    setErrorLine(undefined);
+    setErrorSeverity('error');
+    setErrorHint(undefined);
+    setErrorId(null);
+  };
 
   const handleDownloadFeeDist = () => {
     if (!feeDistChartRef.current) return;
@@ -52,22 +73,73 @@ const MempoolLatencyStats = () => {
   };
 
   useEffect(() => {
+    hasConnectedRef.current = false;
     const ws = new WebSocket(WEBSOCKET_URLS.MAIN_WEBSOCKET);
     wsRef.current = ws;
     ws.onopen = () => {
+      hasConnectedRef.current = true;
       setWsConnected(true);
+      clearErrorState();
       console.log('[WebSocket] Connected');
     };
     ws.onerror = (err) => {
       setWsConnected(false);
+      setError('Backend offline');
+      setErrorSeverity('warning');
+      setErrorLine(
+        `Could not connect to WebSocket at ${WEBSOCKET_URLS.MAIN_WEBSOCKET}.`
+      );
+      setErrorHint(
+        'Start the dashboard API server to view mempool statistics.'
+      );
+      setErrorDetails({
+        component: 'MempoolLatencyStats',
+        endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
+        eventType: err.type,
+        readyState: ws.readyState,
+      });
       console.error('[WebSocket] Error:', err);
     };
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
+        if (msg.type === 'error') {
+          if (
+            typeof msg.data === 'object' &&
+            msg.data?.source &&
+            msg.data.source !== 'mempool'
+          ) {
+            return;
+          }
+          const rawMsg =
+            typeof msg.data === 'string'
+              ? msg.data
+              : msg.data?.message || 'Unknown error';
+          const shortTitle =
+            (typeof msg.data === 'object' && msg.data?.title) ||
+            (rawMsg.includes(': ') ? rawMsg.split(': ')[0] : rawMsg);
+          const id =
+            typeof msg.data === 'object' && msg.data?.id ? msg.data.id : null;
+          setError(shortTitle);
+          setErrorSeverity('error');
+          setErrorLine(rawMsg);
+          setErrorHint(
+            (typeof msg.data === 'object' && msg.data?.hint) ||
+              'Check the dashboard API server logs and node connection.'
+          );
+          setErrorId(id);
+          setErrorDetails({
+            component: 'MempoolLatencyStats',
+            endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
+            payload: msg,
+          });
+          return;
+        }
         if (msg.type === 'mempool_update') {
           const data = msg.data;
           setMempoolData(data);
+          setLastUpdated(new Date().toLocaleTimeString());
+          clearErrorState();
           const latest = data?.block_fee_history?.[0];
           if (latest) {
             setBlockFeeHistory((prev) => {
@@ -87,12 +159,39 @@ const MempoolLatencyStats = () => {
         }
       } catch (e) {
         console.error('WebSocket message parse error:', e);
+        setError('Failed to parse data');
+        setErrorSeverity('error');
+        setErrorLine('Received malformed JSON from the WebSocket stream.');
+        setErrorHint('Check the dashboard API output for invalid payloads.');
+        setErrorDetails({
+          component: 'MempoolLatencyStats',
+          endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
+          error: e instanceof Error ? e.message : String(e),
+          rawPayload: event.data,
+        });
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event?: CloseEvent) => {
       setWsConnected(false);
       console.log('[WebSocket] Disconnected');
+      if (hasConnectedRef.current) {
+        setError('Connection lost');
+        setErrorSeverity('warning');
+        setErrorLine(
+          `WebSocket closed (code ${event?.code ?? 1006}: ${event?.reason || 'Connection closed'}).`
+        );
+        setErrorHint(
+          'Restart the dashboard API server to resume live mempool updates.'
+        );
+        setErrorDetails({
+          component: 'MempoolLatencyStats',
+          endpoint: WEBSOCKET_URLS.MAIN_WEBSOCKET,
+          eventType: 'close',
+          code: event?.code,
+          reason: event?.reason || 'Connection closed',
+        });
+      }
     };
 
     return () => {
@@ -108,11 +207,38 @@ const MempoolLatencyStats = () => {
 
   if (!mempoolData) {
     return (
-      <div className="flex items-center justify-center h-full w-full">
-        <div className="flex flex-col items-center">
-          <Loader className="h-8 w-8 text-[#0077B6] animate-spin" />
-          <p className="mt-4 text-[#0077B6]">Loading Mempool Stats...</p>
-        </div>
+      <div className="w-full p-4">
+        {error ? (
+          <>
+            <div className="flex justify-end mb-4">
+              <ContextualError
+                compact
+                align="right"
+                showNodeHealthLink={
+                  errorSeverity === 'error' && Boolean(errorId)
+                }
+                nodeHealthHref={
+                  errorId
+                    ? `/node-health?errorId=${encodeURIComponent(errorId)}`
+                    : '/node-health'
+                }
+                severity={errorSeverity}
+                message={error}
+                errorLine={errorLine}
+                hint={errorHint}
+                details={errorDetails}
+              />
+            </div>
+            <div className="flex items-center justify-center py-12 text-gray-400 text-sm">
+              No mempool data available
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-col items-center justify-center h-full py-12">
+            <Loader className="h-8 w-8 text-[#0077B6] animate-spin" />
+            <p className="mt-4 text-[#0077B6]">Loading Mempool Stats...</p>
+          </div>
+        )}
       </div>
     );
   }
@@ -140,6 +266,33 @@ const MempoolLatencyStats = () => {
 
   return (
     <div className="flex flex-col gap-8 p-6 text-gray-100">
+      {(lastUpdated || error) && (
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          {lastUpdated && (
+            <div className="flex items-center gap-1.5 text-xs text-gray-500">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Last updated: {lastUpdated}</span>
+            </div>
+          )}
+          {error && (
+            <ContextualError
+              compact
+              align="right"
+              showNodeHealthLink={errorSeverity === 'error' && Boolean(errorId)}
+              nodeHealthHref={
+                errorId
+                  ? `/node-health?errorId=${encodeURIComponent(errorId)}`
+                  : '/node-health'
+              }
+              severity={errorSeverity}
+              message={error}
+              errorLine={errorLine}
+              hint={errorHint}
+              details={errorDetails}
+            />
+          )}
+        </div>
+      )}
       {/* --- Overview --- */}
       <section className="rounded-xl p-3 shadow-sm">
         <div className="grid sm:grid-cols-1 md:grid-cols-4 gap-4 mb-6">

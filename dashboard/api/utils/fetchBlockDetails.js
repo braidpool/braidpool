@@ -1,5 +1,10 @@
 import WebSocket from 'ws';
 import { rpcWithEnv } from './rpcWithEnv.js';
+import {
+  clearStreamError,
+  recordNodeHealthError,
+  setStreamError,
+} from './classifyRpcError.js';
 
 let lastBlockHash = null;
 let blockHistory = [];
@@ -8,7 +13,7 @@ const AVERAGING_WINDOW = 10;
 export let latestBlockPayload = null;
 export let latestStatsPayload = null;
 
-export async function fetchBlockDetails(wss) {
+export async function fetchBlockDetails(wss, { onNodeHealthError } = {}) {
   try {
     const blockchainInfo = await rpcWithEnv({ method: 'getblockchaininfo' });
     const latestHeight = blockchainInfo.blocks;
@@ -20,6 +25,7 @@ export async function fetchBlockDetails(wss) {
 
     // Skip if no new block
     if (blockHash === lastBlockHash && lastBlockHash !== null) {
+      clearStreamError('block_details');
       return;
     }
 
@@ -94,11 +100,12 @@ export async function fetchBlockDetails(wss) {
 
     latestBlockPayload = blockPayload;
     latestStatsPayload = statsPayload;
+    clearStreamError('block_details');
 
     broadcastToClients(wss, blockPayload, statsPayload);
   } catch (err) {
     console.error('Block fetch failed:', err.message);
-    broadcastError(wss, err);
+    broadcastError(wss, err, onNodeHealthError);
   }
 }
 
@@ -146,15 +153,23 @@ function broadcastToClients(wss, blockPayload, statsPayload) {
 }
 
 // Helper: Broadcast errors
-function broadcastError(wss, err) {
+function broadcastError(wss, err, onNodeHealthError) {
+  const entry = recordNodeHealthError(err, 'fetchBlockDetails');
   const errorPayload = {
     type: 'error',
     data: {
+      id: entry.id,
+      source: 'block_details',
+      title: entry.message,
+      hint: entry.hint,
+      severity: entry.severity,
       message: `Block data fetch failed: ${err.message}`,
       timestamp: Date.now(),
       error: err.code || 'UNKNOWN_ERROR',
     },
   };
+  setStreamError('block_details', errorPayload);
+  onNodeHealthError?.(entry);
 
   wss.clients.forEach((client) => {
     if (client.readyState === WebSocket.OPEN) {
