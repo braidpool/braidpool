@@ -753,6 +753,28 @@ impl DownstreamClient {
                 .await;
         }
 
+        // Reject shares submitted against a job from a previous block. The newest
+        // local job carries the most recent previous block hash bitcoind reported, so
+        // a stored local job with a different (older) previous block hash is stale.
+        // Without this check the share is built with the old prev_blockhash (below),
+        // added to the braid as a bead and relayed to bitcoind as a stale block even
+        // though a newer block already exists (see issue #680).
+        if let Some(current_prev) = global_job_store.lock().await.current_local_prev_blockhash() {
+            if submitted_job.blocktemplate.previousblockhash != current_prev {
+                warn!(
+                    connection_id = %connection_id_hex,
+                    job_prev_blockhash = %submitted_job.blocktemplate.previousblockhash,
+                    current_prev_blockhash = %current_prev,
+                    "Rejecting stale share: job is for a previous block"
+                );
+                self.share_counters.stale += 1;
+                return Err(StratumErrors::MiningJobNotFound {
+                    job_id: None,
+                    template_id: Some(template_id.clone()),
+                });
+            }
+        }
+
         let ntime_u32 = match u32::from_str_radix(ntime, 16) {
             Ok(v) => v,
             Err(e) => {
@@ -2254,6 +2276,22 @@ impl GlobalJobStore {
             .filter(|(_, tid)| **tid == *template_id)
             .map(|(&id, _)| id)
             .max()
+    }
+
+    /// Previous block hash of the most recently stored local (Braidpool) job, or
+    /// `None` if no local job is stored.
+    ///
+    /// The newest local job carries the most recent previous block hash bitcoind
+    /// reported. `mining.submit` uses this to reject shares whose job is for an
+    /// earlier block (see issue #680). Upstream jobs are ignored because they carry
+    /// the upstream pool's own clean_jobs handling.
+    pub fn current_local_prev_blockhash(&self) -> Option<BlockHash> {
+        self.job_id_to_template
+            .iter()
+            .filter_map(|(&id, tid)| self.jobs.get(tid).map(|job| (id, job)))
+            .filter(|(_, job)| !job.is_upstream_job)
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, job)| job.blocktemplate.previousblockhash)
     }
 }
 
@@ -5106,6 +5144,88 @@ mod test {
             .await;
         assert_eq!(client.share_counters.accepted, 1);
         assert_eq!(client.share_counters.stale, 0);
+        assert_eq!(client.share_counters.invalid, 0);
+    }
+
+    #[tokio::test]
+    async fn test_share_counter_previous_block_job_counts_stale() {
+        // Issue #680: a share that is valid proof of work for a job from the
+        // previous block must not be accepted once a new block has produced a
+        // newer job. Jobs are only created when Bitcoin reports a new tip, so a
+        // local job whose previous block hash is no longer the newest local job's
+        // is on a stale block. Accepting it would credit a bead on the old tip and
+        // relay a stale block to bitcoind.
+        let (map, job_id, sh_arc) = job_store_with_entry().await;
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        client.authorized = true;
+        client.extranonce1 = hex::decode("000000009495ac08").unwrap();
+
+        // Grind a nonce that is valid proof of work for the original job, using the
+        // same construction as test_share_counter_valid_submit_counts_accepted.
+        let extranonce2 = "0000000003000000";
+        let ntime = 0x68df7e33u32;
+        let valid_nonce = {
+            let job_map_locked = map.lock().await;
+            let job = job_map_locked.get_by_job_id(job_id).unwrap();
+            let extranonce1_hex = hex::encode(&client.extranonce1);
+            let coinbase_hex = format!(
+                "{}{}{}{}",
+                job.coinbase1, extranonce1_hex, extranonce2, job.coinbase2
+            );
+            let coinbase_bytes = hex::decode(&coinbase_hex).unwrap();
+            let coinbase_tx =
+                bitcoin::Transaction::consensus_decode(&mut Cursor::new(coinbase_bytes)).unwrap();
+            let merkle_root_bytes = calculate_merkle_root(coinbase_tx.compute_txid(), &[]);
+            let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
+            let bits = bitcoin::pow::CompactTarget::from_unprefixed_hex("207fffff").unwrap();
+            let target = bitcoin::Target::from_compact(bits);
+            let prev = job.blocktemplate.previousblockhash;
+            let mut valid_nonce = 0u32;
+            for n in 0u32..=u32::MAX {
+                let h = BlockHeader {
+                    version: bitcoin::block::Version::from_consensus(536870912),
+                    prev_blockhash: prev,
+                    merkle_root,
+                    time: ntime,
+                    bits,
+                    nonce: n,
+                };
+                if target.is_met_by(PoolNetwork::Cpunet.block_hash(&h)) {
+                    valid_nonce = n;
+                    break;
+                }
+            }
+            valid_nonce
+        };
+
+        // A new block arrives: a newer local job with a different previous block
+        // hash is stored, which supersedes the original job.
+        {
+            let mut newer = (*map.lock().await.get_by_job_id(job_id).unwrap()).clone();
+            newer.blocktemplate.previousblockhash = bitcoin::BlockHash::from_str(
+                "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048",
+            )
+            .unwrap();
+            map.lock()
+                .await
+                .insert(TemplateId::Braidpool(2), Arc::new(newer));
+        }
+
+        let params = json!([
+            "bitaxe",
+            job_id.to_string(),
+            extranonce2,
+            format!("{:08x}", ntime),
+            format!("{:08x}", valid_nonce)
+        ]);
+        let result = client
+            .handle_submit(&params, map, 1, sh_arc, None, None, None)
+            .await;
+        // Valid proof of work for the old block, but rejected as stale rather than
+        // accepted and relayed.
+        assert!(result.is_err());
+        assert_eq!(client.share_counters.stale, 1);
+        assert_eq!(client.share_counters.accepted, 0);
         assert_eq!(client.share_counters.invalid, 0);
     }
 
