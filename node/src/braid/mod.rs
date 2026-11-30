@@ -91,7 +91,7 @@ impl Braid {
         // If the braid is empty and bead has no parents, treat as genesis bead
         if self.beads.is_empty() && bead.committed_metadata.parents.is_empty() {
             tracing::debug!(
-                " Genesis BeadHash - {:?}",
+                "Genesis beadhash - {:?}",
                 compute_block_hash(&bead.block_header, self.network)
             );
             *self = Braid::new(vec![bead.clone()], self.network);
@@ -303,18 +303,17 @@ impl Braid {
             }
         }
     }
-    /// utility function for GetBeadsAfter request
     ///
     /// Beads are returned with parents before children. The IBD code in `main.rs`
     /// stops reading the reply at the last tip, so it relies on this order.
-    pub fn get_beads_after(&self, old_tips: Vec<BeadHash>) -> Option<Vec<Bead>> {
+    pub fn get_beads_after(&self, old_tips: Vec<BeadHash>, limit: usize) -> Option<Vec<Bead>> {
         let old_tips: HashSet<BeadHash> = old_tips.into_iter().collect();
         tracing::warn!(
             old_tips=?old_tips,"Tips received from the peer for which beads are requested for during IBD"
         );
         //In case no tips are present i.e. the new braid-node has been initialized
         if old_tips.len() == 0 {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
         let mut response_beads = Vec::new();
         let mut smallest_index = usize::MAX;
@@ -328,7 +327,7 @@ impl Braid {
         }
         //If somehow no bead matched that can be due to possible latency/fork so send all the beads instead as fallback
         if smallest_index == usize::MAX {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
 
         tracing::debug!(
@@ -345,12 +344,12 @@ impl Braid {
             }
         }
         if smallest_cohort_index == usize::MAX {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
         tracing::debug!(
             smallest_index=?smallest_index,"Smallest possible cohort index for which the given smallest index is a part of",
         );
-        while smallest_cohort_index < self.cohorts.len() {
+        'cohort_walk: while smallest_cohort_index < self.cohorts.len() {
             let cohort = &self.cohorts[smallest_cohort_index];
             // A cohort is a HashSet, so its iteration order is random. `extend` only
             // adds a bead after all its parents, so sorting by index puts parents first.
@@ -361,6 +360,9 @@ impl Braid {
                 //Not including the beads that are already present in old_tips
                 if !old_tips.contains(&self.compute_bead_hash(&curr_bead)) {
                     response_beads.push(curr_bead);
+                    if response_beads.len() >= limit {
+                        break 'cohort_walk;
+                    }
                 } else {
                     tracing::debug!("This bead is already present in old tips thus skipping");
                 }
