@@ -1140,11 +1140,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               let result_bead: Result<Bead, bitcoin::consensus::encode::Error> = deserialize(&message.data);
                               match result_bead {
                                   Ok(bead) => {
+                                      // Reject beads that don't prove the work they commit to before taking
+                                      // the braid write lock: hashing needs no lock, so an invalid bead is
+                                      // dropped without blocking the braid. Penalize the publisher.
+                                      if !braid.read().await.bead_has_valid_pow(&bead) {
+                                          warn!(
+                                              hash = ?compute_block_hash(&bead.block_header, network),
+                                              source = ?message.source,
+                                              "Rejecting bead with invalid proof-of-work from peer"
+                                          );
+                                          peer_manager_arc
+                                              .write()
+                                              .await
+                                              .penalize_for_invalid_bead(&message.source);
+                                          continue;
+                                      }
                                       // Handle the received bead here
                                       let mut braid_data = braid.write().await;
                                       let bead_hash = braid_data.compute_bead_hash(&bead);
-                                 info!(bead = ?bead, hash = %bead_hash, "Received bead");
-                                let status = {
+                                      info!(bead = ?bead, hash = %bead_hash, "Received bead");
+                                      let status = {
                                           braid_data.extend(&bead)
                                       };
                                       if ibd_spinlock.load(Ordering::SeqCst){
@@ -1608,6 +1623,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         }
                                     };
                                     for bead in beads.into_iter() {
+                                        // PoW check before the write lock: hashing needs no lock, so an
+                                        // invalid bead is dropped and the peer penalized without blocking
+                                        // the braid.
+                                        if !braid.read().await.bead_has_valid_pow(&bead) {
+                                            warn!(hash = ?compute_block_hash(&bead.block_header, network), "Rejecting bead with invalid proof-of-work from peer");
+                                            {
+                                                let mut peer_manager = peer_manager_arc.write().await;
+                                                peer_manager.penalize_for_invalid_bead(&peer);
+                                            }
+                                            continue;
+                                        }
                                         let mut braid_data = braid.write().await;
                                         let bead_hash = braid_data.compute_bead_hash(&bead);
                                         let status = braid_data.extend(&bead);

@@ -2520,3 +2520,44 @@ fn test_get_beads_after_returns_parents_before_children() {
         }
     }
 }
+
+#[test]
+fn bead_pow_validation_accepts_mined_rejects_unmined() {
+    // Empty braid, used only to carry the network for hashing.
+    let braid = Braid::new(vec![], PoolNetwork::Cpunet);
+    // An easy target so a passing (and a failing) nonce are found in a few tries.
+    let easy = bitcoin::CompactTarget::from_unprefixed_hex("207fffff").unwrap();
+    let target = bitcoin::Target::from_compact(easy);
+    let mut bead = emit_bead();
+    bead.committed_metadata.weak_target = easy;
+
+    // A nonce whose header meets the committed target -> valid proof-of-work.
+    let mut good = None;
+    for n in 0u32..1_000_000 {
+        bead.block_header.nonce = n;
+        if target.is_met_by(compute_block_hash(&bead.block_header, PoolNetwork::Cpunet)) {
+            good = Some(n);
+            break;
+        }
+    }
+    bead.block_header.nonce = good.expect("a valid nonce exists for the easy target");
+    assert!(
+        braid.bead_has_valid_pow(&bead),
+        "a bead whose header meets its committed target must pass"
+    );
+
+    // A nonce whose header does NOT meet the committed target -> invalid proof-of-work.
+    let mut bad = None;
+    for n in 0u32..1_000_000 {
+        bead.block_header.nonce = n;
+        if !target.is_met_by(compute_block_hash(&bead.block_header, PoolNetwork::Cpunet)) {
+            bad = Some(n);
+            break;
+        }
+    }
+    bead.block_header.nonce = bad.expect("a failing nonce exists");
+    assert!(
+        !braid.bead_has_valid_pow(&bead),
+        "a bead whose header does not meet its committed target must fail"
+    );
+}

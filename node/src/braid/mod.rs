@@ -73,6 +73,19 @@ impl Braid {
         compute_block_hash(&bead.block_header, self.network)
     }
 
+    /// Returns whether `bead` proves the work it commits to.
+    ///
+    /// Returns true if the bead's header hashes at or below the `weak_target` it commits to,
+    /// binding the work done to the target claimed. Receive-path check; network-aware hashing.
+    pub fn bead_has_valid_pow(&self, bead: &Bead) -> bool {
+        let target = bitcoin::Target::from_compact(bead.committed_metadata.weak_target);
+        // The peer chooses weak_target, so this confirms the work matches the claimed
+        // target but not that the target is hard enough. A network-wide minimum target
+        // (below which beads are rejected) is not yet defined, so it is not enforced here.
+        // TODO: reject beads whose weak_target is easier than the per-network minimum.
+        target.is_met_by(compute_block_hash(&bead.block_header, self.network))
+    }
+
     pub fn reset(&mut self) {
         self.beads.clear();
         self.tips.clear();
