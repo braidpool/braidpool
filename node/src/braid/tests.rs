@@ -2466,7 +2466,6 @@ fn test_extend_promotes_transitive_orphan_chain() {
 
 #[test]
 fn test_get_beads_after_returns_parents_before_children() {
-    // Braid from issue #678:
     //   G(0) -> A(1); A -> B(2); A -> C(3); B -> D(4)
     // Cohorts are {G}, {A}, {B, C, D} and the tips are C and D.
     // A node that already has G and A asks for the beads after A. If D comes
