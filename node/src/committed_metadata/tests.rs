@@ -94,8 +94,8 @@ fn parse_time(value: u32) -> Time {
     Time::from_consensus(value).unwrap()
 }
 
-fn parse_public_key(value: &str) -> PublicKey {
-    PublicKey::from_str(value).unwrap()
+fn parse_public_key(value: &str) -> XOnlyPublicKey {
+    XOnlyPublicKey::from_str(value).unwrap()
 }
 
 fn parse_target(value: u32) -> CompactTarget {
@@ -189,10 +189,7 @@ fn test_committed_metadata_default() {
         metadata.payout_address,
         data.payout_addresses.default.as_str()
     );
-    assert_eq!(
-        metadata.comm_pub_key,
-        parse_public_key(&data.public_keys.default_committed)
-    );
+    assert_eq!(metadata.comm_pub_key, placeholder_xonly_pubkey());
     assert_eq!(metadata.min_target, parse_target(data.targets.default_bits));
     assert_eq!(
         metadata.weak_target,
@@ -354,8 +351,10 @@ fn test_committed_metadata_consensus_field_order_decode() {
     let decoded_payout = String::consensus_decode(&mut reader).unwrap();
     let decoded_start_timestamp =
         Time::from_consensus(u32::consensus_decode(&mut reader).unwrap()).unwrap();
-    let decoded_pubkey =
-        PublicKey::from_slice(&Vec::<u8>::consensus_decode(&mut reader).unwrap()).unwrap();
+    let mut pubkey_bytes = [0u8; 32];
+    use bitcoin::io::Read;
+    reader.read_exact(&mut pubkey_bytes).unwrap();
+    let decoded_pubkey = XOnlyPublicKey::from_slice(&pubkey_bytes).unwrap();
     let decoded_min_target = CompactTarget::consensus_decode(&mut reader).unwrap();
     let decoded_weak_target = CompactTarget::consensus_decode(&mut reader).unwrap();
     let decoded_miner_ip = String::consensus_decode(&mut reader).unwrap();
@@ -503,4 +502,10 @@ fn an_oversized_length_prefix_is_refused_before_reading() {
         matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
         "expected the bound error, not running out of input: {err:?}"
     );
+}
+#[test]
+fn placeholder_key_is_a_valid_point_and_not_the_generator() {
+    let key = placeholder_xonly_pubkey();
+    assert_eq!(key.to_string(), PLACEHOLDER_XONLY_PUBKEY_HEX);
+    assert_ne!(key, default_xonly_pubkey());
 }
