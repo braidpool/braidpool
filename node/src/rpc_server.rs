@@ -348,17 +348,19 @@ impl RpcServer for RpcServerImpl {
             hash = %bead_hash,
             "Add bead request received"
         );
-        let success_status = braid_data.extend(&bead);
+        let mut fee_validator = match &self.fee_validator {
+            Some(fee_validator) => Some(fee_validator.lock().await),
+            None => None,
+        };
+        let success_status = match fee_validator.as_mut() {
+            Some(validator) => {
+                braid_data.extend_with(&bead, &mut |braid, bead| validator.admit(braid, bead))
+            }
+            None => braid_data.extend(&bead),
+        };
 
         match success_status {
             AddBeadStatus::BeadAdded { promoted_orphans } => {
-                let mut fee_validator = match &self.fee_validator {
-                    Some(fee_validator) => Some(fee_validator.lock().await),
-                    None => None,
-                };
-                if let Some(fee_validator) = fee_validator.as_mut() {
-                    fee_validator.on_beads_added(&braid_data, &bead, &promoted_orphans);
-                }
                 let persisted = crate::db::persist_added_bead(
                     &braid_data,
                     &bead,
@@ -389,6 +391,9 @@ impl RpcServer for RpcServerImpl {
             }
             AddBeadStatus::ParentsNotYetReceived => {
                 Ok("Bead queued, waiting for parents".to_string())
+            }
+            AddBeadStatus::AwaitingTxs => {
+                Ok("Bead queued, waiting for its transactions".to_string())
             }
         }
     }
@@ -1209,7 +1214,7 @@ pub async fn run_rpc_server_with_validator(
 }
 
 /// Call Bitcoin RPC method directly using HTTP JSON-RPC
-async fn call_bitcoin_rpc_direct(
+pub(crate) async fn call_bitcoin_rpc_direct(
     config: &BitcoinRpcConfig,
     method: &str,
     params: &serde_json::Value,

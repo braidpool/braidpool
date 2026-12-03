@@ -740,6 +740,8 @@ impl AuditDAG {
                         "Parents not yet received, treating as orphan"
                     );
                 }
+                // Plain `extend` admits every bead, so it never holds one.
+                AddBeadStatus::AwaitingTxs => {}
             }
         }
         self.records.insert(share_id.clone(), record);

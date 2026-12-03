@@ -162,6 +162,15 @@ impl BraidPoolBehaviour {
         self.send_bead_response(channel, BeadResponse::Genesis(BeadHashes(genesis)))
     }
 
+    /// Answers `GetTxs` with transaction bodies and their fees.
+    pub fn respond_with_txs(
+        &mut self,
+        channel: ResponseChannel<BeadResponse>,
+        txs: Vec<(bitcoin::Transaction, u64)>,
+    ) -> Result<(), ResponseChannelClosed> {
+        self.send_bead_response(channel, BeadResponse::Txs(crate::bead::TxsWithFees(txs)))
+    }
+
     // Respond with an error
     pub fn respond_with_error(
         &mut self,

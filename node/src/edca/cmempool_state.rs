@@ -1,3 +1,4 @@
+use crate::bead::Bead;
 use crate::braid::Braid;
 use bitcoin::hashes::{sha256d, Hash, HashEngine};
 use bitcoin::{BlockHash, Txid};
@@ -119,6 +120,30 @@ impl EpochState {
         }
 
         self.per_bead.get(&bead_index).map(|state| state.key)
+    }
+
+    /// Derives the state `bead` was mined on from its parents, before the bead
+    /// is in `braid`.
+    pub fn state_from_parents(&mut self, braid: &Braid, bead: &Bead) -> Option<(StateKey, usize)> {
+        if bead.block_header.prev_blockhash != self.anchor {
+            return None;
+        }
+        let mut parents = Vec::with_capacity(bead.committed_metadata.parents.len());
+        for parent_hash in &bead.committed_metadata.parents {
+            let parent_index = *braid.bead_index_mapping.get(parent_hash)?;
+            let parent = braid.beads.get(parent_index)?;
+            if parent.block_header.prev_blockhash == self.anchor {
+                self.state_key(braid, parent_index)?;
+                parents.push(parent_index);
+            }
+        }
+        let state = self.derive(braid, &parents)?;
+        let size = state
+            .members
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+        Some((state.key, size))
     }
 
     /// Returns the transactions in the recorded state of the bead at

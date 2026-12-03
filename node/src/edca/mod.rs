@@ -1,6 +1,7 @@
 pub mod bead_validator;
 pub mod cmempool_state;
 pub mod decay;
+pub mod fetch_fees;
 pub mod fixed;
 pub mod payout;
 pub mod score;

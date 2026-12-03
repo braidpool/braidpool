@@ -380,3 +380,40 @@ fn test_bead_sync_error_codec() {
     let result = BeadSyncError::consensus_decode(&mut cursor);
     assert!(result.is_err(), "Should fail to decode invalid error type");
 }
+
+#[test]
+fn get_txs_and_txs_round_trip() {
+    let request = BeadRequest::GetTxs(crate::committed_metadata::TxIdVec(vec![
+        Txid::from_byte_array([1u8; 32]),
+        Txid::from_byte_array([2u8; 32]),
+    ]));
+    let mut buffer = Vec::new();
+    request.consensus_encode(&mut buffer).unwrap();
+    assert_eq!(
+        BeadRequest::consensus_decode(&mut buffer.as_slice()).unwrap(),
+        request
+    );
+
+    let response = BeadResponse::Txs(super::TxsWithFees(vec![(
+        crate::committed_metadata::placeholder_coinbase(),
+        1_234,
+    )]));
+    let mut buffer = Vec::new();
+    response.consensus_encode(&mut buffer).unwrap();
+    assert_eq!(
+        BeadResponse::consensus_decode(&mut buffer.as_slice()).unwrap(),
+        response
+    );
+}
+
+// A reply naming more bodies than one GetTxs is answered with is refused
+// before any body is decoded.
+#[test]
+fn txs_reply_over_the_cap_is_rejected() {
+    let over = super::MAX_TXS_PER_REPLY + 1;
+    let mut buffer = Vec::new();
+    bitcoin::VarInt(over as u64)
+        .consensus_encode(&mut buffer)
+        .unwrap();
+    assert!(super::TxsWithFees::consensus_decode(&mut buffer.as_slice()).is_err());
+}

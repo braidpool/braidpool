@@ -77,6 +77,28 @@ pub fn root_from_branch(coinbase_txid: Txid, branch: &[[u8; 32]]) -> TxMerkleNod
     TxMerkleNode::from_byte_array(current)
 }
 
+/// Returns the merkle siblings above the coinbase of a block whose
+/// non-coinbase transactions are `txids`, in that order: the branch
+/// [`root_from_branch`] folds the coinbase txid up.
+pub fn coinbase_branch(txids: &[Txid]) -> Vec<[u8; 32]> {
+    // The coinbase slot never becomes a sibling, so its value is irrelevant.
+    let mut level: Vec<[u8; 32]> = std::iter::once([0u8; 32])
+        .chain(txids.iter().map(|txid| txid.to_byte_array()))
+        .collect();
+    let mut branch = Vec::new();
+    while level.len() > 1 {
+        if level.len() % 2 == 1 {
+            level.push(level[level.len() - 1]);
+        }
+        branch.push(level[1]);
+        level = level
+            .chunks(2)
+            .map(|pair| hash_pair(&pair[0], &pair[1]))
+            .collect();
+    }
+    branch
+}
+
 /// Where a committed-mempool state sits on the Bitcoin chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainAnchor {
@@ -304,5 +326,31 @@ impl TemplateCache {
     /// Returns whether no template is retained.
     pub fn is_empty(&self) -> bool {
         self.templates.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The branch folds the coinbase txid to the same root Bitcoin computes,
+    // for every transaction count up to a few levels, odd counts included.
+    #[test]
+    fn coinbase_branch_folds_to_the_block_merkle_root() {
+        let coinbase = Txid::from_byte_array([0xCB; 32]);
+        for count in 0..9u8 {
+            let txids: Vec<Txid> = (1..=count)
+                .map(|byte| Txid::from_byte_array([byte; 32]))
+                .collect();
+            let expected = bitcoin::merkle_tree::calculate_root(
+                std::iter::once(coinbase).chain(txids.clone()),
+            )
+            .map(|root: Txid| TxMerkleNode::from_byte_array(root.to_byte_array()));
+            assert_eq!(
+                Some(root_from_branch(coinbase, &coinbase_branch(&txids))),
+                expected,
+                "{count} transactions"
+            );
+        }
     }
 }

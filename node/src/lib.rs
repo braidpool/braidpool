@@ -352,7 +352,8 @@ async fn record_template_snapshot(
         .skip(1)
         .map(|tx| tx.compute_txid())
         .collect();
-    match fee_validator.lock().await.insert_template_parts(
+    let mut fee_validator = fee_validator.lock().await;
+    match fee_validator.insert_template_parts(
         template_header.prev_blockhash,
         height,
         &committed_txids,
@@ -360,6 +361,8 @@ async fn record_template_snapshot(
         fees,
     ) {
         Ok(state_key) => {
+            // Bodies and fees for pricing cache misses on this block.
+            fee_validator.remember_txs(template_transactions.get(1..).unwrap_or_default(), fees);
             debug!(template_id = %template_id, state_key = ?state_key, "Template snapshot recorded");
         }
         Err(error) => {
@@ -506,7 +509,17 @@ impl SwarmHandler {
             block_header: candidate_block_header,
             uncommitted_metadata: candidate_block_bead_uncommitted_metadata,
         };
-        let status = braid_data.extend(&weak_share);
+
+        let mut fee_validator = match &self.fee_validator {
+            Some(fee_validator) => Some(fee_validator.lock().await),
+            None => None,
+        };
+        let status = match fee_validator.as_mut() {
+            Some(validator) => {
+                braid_data.extend_with(&weak_share, &mut |braid, bead| validator.admit(braid, bead))
+            }
+            None => braid_data.extend(&weak_share),
+        };
         match status {
             AddBeadStatus::BeadAdded { promoted_orphans } => {
                 let new_tips: Vec<_> = braid_data.tips.iter().map(|&idx| idx).collect();
@@ -517,15 +530,6 @@ impl SwarmHandler {
                     "Braid extended successfully"
                 );
 
-                // Self-mined beads pass the same fee validation as peer beads,
-                // so both paths store the same verdict for the same bead.
-                let mut fee_validator = match &self.fee_validator {
-                    Some(fee_validator) => Some(fee_validator.lock().await),
-                    None => None,
-                };
-                if let Some(fee_validator) = fee_validator.as_mut() {
-                    fee_validator.on_beads_added(&braid_data, &weak_share, &promoted_orphans);
-                }
                 db::persist_added_bead(
                     &braid_data,
                     &weak_share,
@@ -584,6 +588,19 @@ impl SwarmHandler {
                         });
                     }
                 };
+            }
+            // Bead in pending and waiting for validation of txs .
+            AddBeadStatus::AwaitingTxs => {
+                let bead_hash = braid_data.compute_bead_hash(&weak_share);
+                warn!(hash = %bead_hash, "Own bead held for transaction fees");
+                self.command_sender
+                    .send(SwarmCommand::PropagateValidBead {
+                        bead_bytes: bitcoin::consensus::serialize(&weak_share),
+                    })
+                    .await
+                    .map_err(|e| StratumErrors::CandidateBlockNotSent {
+                        error: e.to_string(),
+                    })?;
             }
             _ => {
                 warn!(status = ?status, hash = %braid_data.compute_bead_hash(&weak_share),

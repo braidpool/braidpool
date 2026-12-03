@@ -226,6 +226,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     });
+    // Our own node, which prices transactions a held bead lacks.
+    let fee_rpc_config = bitcoin_rpc_config.clone();
 
     let rpc_braid = Arc::clone(&braid);
     let rpc_peer_manager = peer_manager_arc.clone();
@@ -1102,8 +1104,62 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tokio::spawn(async move {
             let braid = std::sync::Arc::clone(&braid);
             let peer_manager_arc = peer_manager_arc_for_swarm;
+            // Adds beads that waited too long for their transactions as Unknown.
+            let mut pending_sweep = tokio::time::interval(Duration::from_secs(5));
+            // Transactions our node could not supply, to ask the named peer for.
+            let (peer_txs_tx, mut peer_txs_rx) =
+                mpsc::unbounded_channel::<(libp2p::PeerId, Vec<bitcoin::Txid>)>();
+            // Beads extended again once they stopped waiting for transactions.
+            let (readmitted_tx, mut readmitted_rx) = mpsc::unbounded_channel::<Readmitted>();
+            let resolver = TxResolver {
+                rpc: fee_rpc_config,
+                braid: braid.clone(),
+                fee_validator: fee_validator.clone(),
+                db_tx: db_tx.clone(),
+                ask_peer: peer_txs_tx,
+                readmitted: readmitted_tx,
+            };
+            // The peer each held bead came from, to score it once judged.
+            let mut held_from: HashMap<BeadHash, libp2p::PeerId> = HashMap::new();
             loop {
                 tokio::select! {
+                  _ = pending_sweep.tick() => {
+                      let expired = fee_validator.lock().await.expire_pending(std::time::Instant::now());
+                      resolver.readmit(expired).await;
+                      // Txids no lookup was handed yet: beads held by RPC addbead,
+                      // our own beads, and orphans promoted into a hold.
+                      let wanted = fee_validator.lock().await.take_txs_to_request();
+                      if !wanted.is_empty() {
+                          resolver.spawn(None, wanted, Vec::new());
+                      }
+                  }
+                  Some((peer, txids)) = peer_txs_rx.recv() => {
+                      swarm.behaviour_mut().bead_sync.send_request(&peer, BeadRequest::GetTxs(node::committed_metadata::TxIdVec(txids)));
+                  }
+                  Some((bead_hash, bead, status)) = readmitted_rx.recv() => {
+                      // Same follow-up as a bead judged on arrival.
+                      let source = if matches!(status, braid::AddBeadStatus::AwaitingTxs) {
+                          held_from.get(&bead_hash).copied()
+                      } else {
+                          held_from.remove(&bead_hash)
+                      };
+                      match status {
+                          braid::AddBeadStatus::BeadAdded { .. } => {
+                              if let Some(peer) = source {
+                                  peer_manager_arc.write().await.update_score(&peer, 1.0);
+                              }
+                              if let Err(error) = dashboard_notifier.new_bead.send(Some(bead)) {
+                                  debug!("No dashboard subscriber for new bead notification - {error}");
+                              }
+                          }
+                          braid::AddBeadStatus::InvalidBead => {
+                              if let Some(peer) = source {
+                                  peer_manager_arc.write().await.penalize_for_invalid_bead(&peer);
+                              }
+                          }
+                          _ => {}
+                      }
+                  }
                   swarm_event = swarm.select_next_some()=>{
                       match swarm_event{
                           SwarmEvent::Behaviour(BraidPoolBehaviourEvent::Kademlia(
@@ -1163,7 +1219,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                       let bead_hash = braid_data.compute_bead_hash(&bead);
                                  info!(bead = ?bead, hash = %bead_hash, "Received bead");
                                 let status = {
-                                          braid_data.extend(&bead)
+                                          // Fee validation comes before the bead enters the braid.
+                                          // Fetching status of extension and transactions required in case of cache-miss
+                                          // to be firstly checked locally and then requesting from peers .
+                                          let (status, wanted_txs) = {
+                                              let mut fee_validator = fee_validator.lock().await;
+                                              let status = braid_data.extend_with(&bead, &mut |braid, bead| fee_validator.admit(braid, bead));
+                                              (status, fee_validator.take_txs_to_request())
+                                          };
+                                          if matches!(status, braid::AddBeadStatus::AwaitingTxs) {
+                                              held_from.insert(bead_hash, message.source);
+                                          }
+                                          // Cache miss: our node first, then the peer that sent the bead.
+                                          // Only txids no lookup was handed yet, so other beads arriving
+                                          // while one is held start nothing.
+                                          if !wanted_txs.is_empty() {
+                                              resolver.spawn(Some(message.source), wanted_txs, Vec::new());
+                                          }
+                                          status
                                       };
                                       if ibd_spinlock.load(Ordering::SeqCst){
                                          let broadcast_ts = bead.uncommitted_metadata.broadcast_timestamp.clone().to_consensus_u32();
@@ -1213,8 +1286,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             if !args.audit {
                                                 // Validate the fee claim before persisting, so the verdict is stored with the bead
                                                 let persisted = {
-                                                    let mut fee_validator = fee_validator.lock().await;
-                                                    fee_validator.on_beads_added(&braid_data, &bead, promoted_orphans);
+                                                    let fee_validator = fee_validator.lock().await;
                                                     node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), Some(&*fee_validator as &(dyn node::edca::FeeVerdictSource + Sync)), &db_tx).await
                                                 };
                                                 if let Err(error) = persisted {
@@ -1269,7 +1341,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                      }
                                                      continue;
                                                  },
-                                                 braid::AddBeadStatus::BeadAdded { .. } | braid::AddBeadStatus::DagAlreadyContainsBead =>{
+                                                 braid::AddBeadStatus::BeadAdded { .. } | braid::AddBeadStatus::DagAlreadyContainsBead | braid::AddBeadStatus::AwaitingTxs =>{
                                                      ibd_spinlock.store(false,Ordering::SeqCst);
                                                      continue;
                                                  },
@@ -1314,10 +1386,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     } else if let braid::AddBeadStatus::BeadAdded { promoted_orphans } = &status {
                                         // Validate the fee claim before persisting, so the verdict is stored with the bead
                                         let persisted = {
-                                            let mut fee_validator = fee_validator.lock().await;
-                                            fee_validator.on_beads_added(&braid_data, &bead, promoted_orphans);
-                                            node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), Some(&*fee_validator as &(dyn node::edca::FeeVerdictSource + Sync)), &db_tx).await
-                                        };
+                                                    let fee_validator = fee_validator.lock().await;
+                                                    node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), Some(&*fee_validator as &(dyn node::edca::FeeVerdictSource + Sync)), &db_tx).await
+                                                };
                                         if let Err(error) = persisted {
                                             error!(error = %error, bead_hash = ?compute_block_hash(&bead.block_header, braid_data.network), "Failed to persist bead (GetAllBeads)");
                                             continue;
@@ -1562,6 +1633,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             let _ = swarm.disconnect_peer_id(peer);
                                         }
                                 }
+                                // Adding peer req/resp additional method for requesting transactions
+                                // from peers .
+                                BeadRequest::GetTxs(txids) => {
+                                        let txs = fee_validator.lock().await.serve_txs(&txids.0);
+                                        if swarm.behaviour_mut().respond_with_txs(channel, txs).is_err() {
+                                            warn!(peer = %peer, "Txs response channel closed, disconnecting the peer");
+                                            let _ = swarm.disconnect_peer_id(peer);
+                                        }
+                                }
                                 BeadRequest::GetBeadsAfter(hashes) => {
                                         let braid_lock = braid.read().await;
                                         let beads = braid_lock.get_beads_after(hashes.into());
@@ -1640,7 +1720,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     for bead in beads.into_iter() {
                                         let mut braid_data = braid.write().await;
                                         let bead_hash = braid_data.compute_bead_hash(&bead);
-                                        let status = braid_data.extend(&bead);
+                                        let status = {
+                                          // Fee validation comes before the bead enters the braid.
+                                          let (status, wanted_txs) = {
+                                              let mut fee_validator = fee_validator.lock().await;
+                                              let status = braid_data.extend_with(&bead, &mut |braid, bead| fee_validator.admit(braid, bead));
+                                              (status, fee_validator.take_txs_to_request())
+                                          };
+                                          if matches!(status, braid::AddBeadStatus::AwaitingTxs) {
+                                              held_from.insert(bead_hash, peer);
+                                          }
+                                          // Cache miss: our node first, then the peer that sent the bead.
+                                          if !wanted_txs.is_empty() {
+                                              resolver.spawn(Some(peer), wanted_txs, Vec::new());
+                                          }
+                                          status
+                                      };
                                         let curr_beadhash = bead_hash.to_string();
                                         if let braid::AddBeadStatus::InvalidBead = status {
                                             warn!("Invalid bead received from peer");
@@ -1652,9 +1747,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         } else if let braid::AddBeadStatus::BeadAdded { promoted_orphans } = &status {
                                             if !args.audit {
 
-                                                //persisting the received beads from peer onto DB(disk)
-                                                // Beads fetched during sync are not fee-validated
-                                                if let Err(error) = node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), None, &db_tx).await {
+                                                //persisting the received beads from peer onto DB(disk), with their fee verdicts
+                                                let persisted = {
+                                                    let fee_validator = fee_validator.lock().await;
+                                                    node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), Some(&*fee_validator as &(dyn node::edca::FeeVerdictSource + Sync)), &db_tx).await
+                                                };
+                                                if let Err(error) = persisted {
                                                     error!(error = %error, bead_hash = ?curr_beadhash, "Failed to persist bead (GetBeadsAfter)");
                                                     continue;
                                                 }
@@ -1949,6 +2047,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                              warn!("Peer requested bead hashes not found in local store");
                                          }
                                      },
+                                     BeadResponse::Txs(txs) => {
+                                         // The peer's fee claims are ignored .
+                                         let bodies = txs.0.into_iter().map(|(tx, _)| tx).collect();
+                                         resolver.spawn(Some(peer), Vec::new(), bodies);
+                                     }
                                  };
                              }
                          }
@@ -2147,4 +2250,109 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// A bead the fee validator stopped holding, extended into the braid again:
+/// its hash, the bead and what the extension returned.
+type Readmitted = (BeadHash, Bead, braid::AddBeadStatus);
+
+/// Finds the fees held beads lack and extends the braid with each bead once
+/// its fees are in, off the swarm loop so a lookup neither stalls it nor
+/// deadlocks with a caller holding the braid lock.
+#[derive(Clone)]
+struct TxResolver {
+    /// Our own node, through bitcoin-rpc-multiprocess. Without it nothing
+    /// can be priced, so nothing is looked up or asked of peers.
+    rpc: Option<BitcoinRpcConfig>,
+    braid: Arc<RwLock<braid::Braid>>,
+    fee_validator: node::edca::SharedBeadValidator,
+    db_tx: mpsc::Sender<node::db::BraidpoolDBTypes>,
+    /// Txids our node lacks, for a `GetTxs` to the named peer.
+    ask_peer: mpsc::UnboundedSender<(libp2p::PeerId, Vec<bitcoin::Txid>)>,
+    /// Every readmitted bead, for the swarm loop's peer scoring and
+    /// dashboard notice.
+    readmitted: mpsc::UnboundedSender<Readmitted>,
+}
+
+impl TxResolver {
+    /// Looks up `wanted` txs and prices this and
+    /// `peer_bodies` through our node.
+    fn spawn(
+        &self,
+        peer: Option<libp2p::PeerId>,
+        mut wanted: Vec<bitcoin::Txid>,
+        peer_bodies: Vec<bitcoin::Transaction>,
+    ) {
+        // Taking self deep copy .
+        let _self = self.clone();
+        tokio::spawn(async move {
+            let Some(rpc) = _self.rpc.as_ref() else {
+                return;
+            };
+            // The beads wrt to whom transactions have been validated .
+            let mut ready = Vec::new();
+            if !peer_bodies.is_empty() {
+                // The peer's fee claims are not used: our node prices the bodies.
+                let priced = node::edca::fetch_fees::price_txs(rpc, peer_bodies).await;
+                ready.extend(_self.fee_validator.lock().await.on_found_txs(priced));
+            }
+            loop {
+                if !wanted.is_empty() {
+                    // fetching transactions from own cmempoold node or from peer .
+                    let known = node::edca::fetch_fees::fetch_node_txs(rpc, &wanted).await;
+                    let found: std::collections::HashSet<bitcoin::Txid> =
+                        known.iter().map(|(tx, _)| tx.compute_txid()).collect();
+                    // Removing the beads from pending state and extending them .
+                    ready.extend(_self.fee_validator.lock().await.on_found_txs(known));
+                    // If some of the required transactions were not fetched and validated from local cmempoold
+                    // instance .
+                    let unknown: Vec<bitcoin::Txid> = wanted
+                        .into_iter()
+                        .filter(|txid| !found.contains(txid))
+                        .collect();
+                    // Requesting the remaining txs from a peer .
+                    if let Some(peer) = peer.filter(|_| !unknown.is_empty()) {
+                        let _ = _self.ask_peer.send((peer, unknown));
+                    }
+                }
+                // Readmitting the completed/pending beads after transactions have been validated .
+                _self.readmit(std::mem::take(&mut ready)).await;
+                wanted = _self.fee_validator.lock().await.take_txs_to_request();
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Extends the braid with beads the fee validator stopped holding,
+    /// persisting each one that enters it and reporting each on `readmitted`.
+    async fn readmit(&self, beads: Vec<Bead>) {
+        if beads.is_empty() {
+            return;
+        }
+        // Braid lock before the validator, as everywhere else.
+        let mut braid_data = self.braid.write().await;
+        let mut fee_validator = self.fee_validator.lock().await;
+        for bead in beads {
+            let bead_hash = braid_data.compute_bead_hash(&bead);
+            let status =
+                braid_data.extend_with(&bead, &mut |braid, bead| fee_validator.admit(braid, bead));
+            if let braid::AddBeadStatus::BeadAdded { promoted_orphans } = &status {
+                let verdicts = &*fee_validator as &(dyn node::edca::FeeVerdictSource + Sync);
+                if let Err(error) = node::db::persist_added_bead(
+                    &braid_data,
+                    &bead,
+                    promoted_orphans.iter(),
+                    Some(verdicts),
+                    &self.db_tx,
+                )
+                .await
+                {
+                    error!(error = %error, "Failed to persist a bead that waited for its transactions");
+                }
+            }
+            let _ = self.readmitted.send((bead_hash, bead, status));
+        }
+    }
 }

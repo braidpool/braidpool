@@ -14,7 +14,7 @@ use num::ToPrimitive;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::UNIX_EPOCH;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
@@ -2177,6 +2177,25 @@ impl GlobalJobStore {
         }
     }
 
+    /// Drops every local job built on a block other than `tip`, so a share for
+    /// one is rejected as stale instead of becoming a bead on an old block.
+    /// Returns whether any job was dropped, i.e. whether the tip changed.
+    pub fn drop_local_jobs_not_on(&mut self, tip: BlockHash) -> bool {
+        let stale: HashSet<TemplateId> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| !job.is_upstream_job && job.blocktemplate.previousblockhash != tip)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        self.job_id_to_template
+            .retain(|_, tid| !stale.contains(tid));
+        self.jobs.retain(|tid, _| !stale.contains(tid));
+        true
+    }
+
     /// Insert a job into the store. Returns the assigned numeric job_id.
     ///
     /// Uses `entry().or_insert()` so if `template_id` already exists the existing
@@ -2613,6 +2632,12 @@ impl Notifier {
                         template_id = %template_id,
                         "Received new block template"
                     );
+                    // A new tip makes every job on the old block stale.
+                    let clean_job = self
+                        .job_store
+                        .lock()
+                        .await
+                        .drop_local_jobs_not_on(template.previousblockhash);
                     let connection_snapshot = downstream_connection_map
                         .read()
                         .await
@@ -2624,7 +2649,6 @@ impl Notifier {
                         continue;
                     }
 
-                    let clean_job = false;
                     let job_notification = match Self::construct_job_notification(
                         clean_job,
                         template.clone(),
