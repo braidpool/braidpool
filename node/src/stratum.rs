@@ -481,6 +481,7 @@ impl DownstreamClient {
                     let notification_sent_res = notification_sender
                         .send(NotifyCmd::SendLatestTemplateToNewDownstream {
                             new_downstream_addr: peer_addr.clone(),
+                            requested_at: std::time::Instant::now(),
                         })
                         .await;
                     match notification_sent_res {
@@ -2054,9 +2055,11 @@ pub enum NotifyCmd {
     },
     SendLatestTemplateToNewDownstream {
         new_downstream_addr: String,
+        requested_at: std::time::Instant,
     },
     SendUpstreamJob {
         job_notification: crate::stratum::JobNotification,
+        ready_at: std::time::Instant,
     },
     BroadcastDifficulty {
         difficulty: f64,
@@ -2691,6 +2694,7 @@ impl Notifier {
                             debug!(
                                 connection_id = %connection_id_hex,
                                 peer = %peer_adr,
+                                job_id = %numeric_job_id,
                                 latency_us = %latency_us,
                                 queue_depth = %queue_depth,
                                 "mining.notify delivered to miner"
@@ -2707,6 +2711,7 @@ impl Notifier {
 
                 NotifyCmd::SendLatestTemplateToNewDownstream {
                     new_downstream_addr,
+                    requested_at,
                 } => {
                     if let Some(cache_lock) = &upstream_cache {
                         let cache = cache_lock.read().await;
@@ -2735,9 +2740,15 @@ impl Notifier {
                                 .await
                                 {
                                     Ok(_) => {
+                                        let latency_us = requested_at.elapsed().as_micros();
+                                        let queue_depth = DOWNSTREAM_CHANNEL_CAPACITY
+                                            - connection_entry.sender.capacity();
                                         debug!(
                                             peer = %new_downstream_addr,
-                                            "Successfully sent cached upstream job"
+                                            job_id = %job_notification.job_id,
+                                            latency_us = %latency_us,
+                                            queue_depth = %queue_depth,
+                                            "mining.notify (upstream) delivered to new miner"
                                         );
                                     }
                                     Err(e) => {
@@ -2829,7 +2840,7 @@ impl Notifier {
                         .await
                         .latest_job_id_for(&current_template_id);
 
-                    let serialized_notification: Result<String, StratumErrors> =
+                    let serialized_notification: Result<(u64, String), StratumErrors> =
                         match job_notification {
                             Ok(job) => {
                                 let numeric_job_id = match existing_job_id {
@@ -2879,15 +2890,15 @@ impl Notifier {
                                         job.clean_jobs
                                     ]),
                                 };
-                                serde_json::to_string(&job_notification_response).map_err(|_| {
-                                    StratumErrors::JobNotificationNotConstructed {
+                                serde_json::to_string(&job_notification_response)
+                                    .map(|serialized| (numeric_job_id, serialized))
+                                    .map_err(|_| StratumErrors::JobNotificationNotConstructed {
                                         job_template: latest_template.clone(),
-                                    }
-                                })
+                                    })
                             }
                             Err(error) => Err(error),
                         };
-                    let job_notification = match serialized_notification {
+                    let (numeric_job_id, job_notification) = match serialized_notification {
                         Ok(job) => job,
                         Err(error) => {
                             error!(
@@ -2897,14 +2908,14 @@ impl Notifier {
                             return Err(error);
                         }
                     };
-                    let dispatch_at = std::time::Instant::now();
                     match connection_entry.sender.send(job_notification).await {
                         Ok(_) => {
-                            let latency_us = dispatch_at.elapsed().as_micros();
+                            let latency_us = requested_at.elapsed().as_micros();
                             let queue_depth =
                                 DOWNSTREAM_CHANNEL_CAPACITY - connection_entry.sender.capacity();
                             debug!(
                                 peer = %new_downstream_addr,
+                                job_id = %numeric_job_id,
                                 latency_us = %latency_us,
                                 queue_depth = %queue_depth,
                                 "mining.notify delivered to new miner"
@@ -2920,7 +2931,10 @@ impl Notifier {
                     }
                 }
 
-                NotifyCmd::SendUpstreamJob { job_notification } => {
+                NotifyCmd::SendUpstreamJob {
+                    job_notification,
+                    ready_at,
+                } => {
                     let compact_bits = match job_notification.parsed_bits {
                         Some(bits) => bits,
                         None => {
@@ -3037,9 +3051,15 @@ impl Notifier {
                         {
                             error!("Failed to send upstream job to {}: {}", peer_addr, e);
                         } else {
-                            info!(
-                                "Sent upstream job {} to {} (bits: {})",
-                                upstream_job_id, peer_addr, job_notification.nbits
+                            let latency_us = ready_at.elapsed().as_micros();
+                            let queue_depth =
+                                DOWNSTREAM_CHANNEL_CAPACITY - downstream_channel.sender.capacity();
+                            debug!(
+                                peer = %peer_addr,
+                                job_id = %upstream_job_id,
+                                latency_us = %latency_us,
+                                queue_depth = %queue_depth,
+                                "mining.notify (upstream) delivered to miner"
                             );
                         }
                     }
