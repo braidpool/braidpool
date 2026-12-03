@@ -1,17 +1,26 @@
+pub mod bead_validator;
+pub mod cmempool_state;
 pub mod decay;
 pub mod fixed;
 pub mod payout;
 pub mod score;
 pub mod settle;
 pub mod state;
+pub mod validate_fees;
 
 use crate::config::PoolNetwork;
 use bitcoin::Network;
 
+pub use bead_validator::{non_coinbase_fees, BeadValidator, SharedBeadValidator};
+pub use cmempool_state::{EpochState, StateKey};
 pub use decay::{DecayTable, MAX_DECAY_TABLE_LEN};
 pub use score::{AmplifierSource, SubsidyOnlyAmplifier};
 pub use settle::{settle, settle_totals, PayoutEntity, PayoutEntry};
 pub use state::{CohortWeights, EdcaState, MinerKey};
+pub use validate_fees::{
+    root_from_branch, verify_fee_against_template, BranchKey, ChainAnchor, FeeCommitment,
+    FeeVerdict, FeeVerdictSource, TemplateCache, TemplateEntry,
+};
 
 /// Protocol parameters for the EDCA payout engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

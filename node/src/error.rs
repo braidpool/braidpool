@@ -604,7 +604,7 @@ pub enum EdcaError {
     },
     /// The active UHPO state carries no weight .
     EmptyPool,
-    /// A settled payout address could not be resolved.
+    /// A miner's payout address has no output script on the pool's network.
     UnresolvedPayoutAddress {
         /// The payout address that could not be resolved.
         payout_address: String,
@@ -683,7 +683,7 @@ impl fmt::Display for EdcaError {
             }
             EdcaError::UnresolvedPayoutAddress { payout_address } => write!(
                 f,
-                "Settled payout address {:?} has no output script on this network",
+                "Payout address {:?} has no output script on this network",
                 payout_address
             ),
             EdcaError::NoQualifyingMiners {
@@ -732,3 +732,112 @@ impl fmt::Display for EdcaError {
     }
 }
 impl std::error::Error for EdcaError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeeProofError {
+    /// The transaction supplied as the coinbase is not a coinbase transaction.
+    NotCoinbase,
+    /// A template's transaction fees sum past `MAX_MONEY`.
+    FeeTotalOverflow,
+    /// A merkle branch sibling was not 32 bytes.
+    InvalidMerkleBranch {
+        /// Length of the offending sibling, in bytes.
+        length: usize,
+    },
+    /// The bead builds on a different block than the state it was checked
+    /// against.
+    AnchorMismatch {
+        /// The block the state builds on.
+        expected: bitcoin::BlockHash,
+        /// The block the bead's header commits to.
+        found: bitcoin::BlockHash,
+    },
+    /// The committed txids do not produce the merkle root in the bead's header.
+    MerkleRootMismatch {
+        /// The merkle root in the bead's header.
+        header: bitcoin::TxMerkleNode,
+        /// The merkle root computed from the bead's transactions.
+        computed: bitcoin::TxMerkleNode,
+    },
+    /// The coinbase outputs sum past `MAX_MONEY`.
+    CoinbaseValueOverflow,
+    /// The coinbase pays out more than the subsidy plus the template's fees.
+    CoinbaseOverpays {
+        /// Sum of the coinbase outputs, in satoshis.
+        coinbase_output_sats: u64,
+        /// The most the coinbase may pay, in satoshis.
+        allowed_sats: u64,
+    },
+    /// The bead's committed transactions are not the state derived from its
+    /// ancestors.
+    CommittedTransactionsMismatch,
+    /// A template's fee list does not have one fee per transaction.
+    FeeCountMismatch {
+        /// Transactions in the template, coinbase excluded.
+        transactions: usize,
+        /// Fees supplied for them.
+        fees: usize,
+    },
+    /// The claimed fee total differs from `coinbase value - subsidy`.
+    FeeCommitmentMismatch {
+        /// `fee_total_sats` from the bead's committed metadata.
+        claimed_fee_sats: u64,
+        /// The fee total implied by the coinbase.
+        derived_fee_sats: u64,
+    },
+}
+
+impl fmt::Display for FeeProofError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FeeProofError::NotCoinbase => {
+                write!(f, "Supplied transaction is not a coinbase transaction")
+            }
+            FeeProofError::FeeTotalOverflow => {
+                write!(f, "Template transaction fees sum past MAX_MONEY")
+            }
+            FeeProofError::CoinbaseOverpays {
+                coinbase_output_sats,
+                allowed_sats,
+            } => write!(
+                f,
+                "Coinbase pays {coinbase_output_sats} sats, more than the {allowed_sats} sats its template allows"
+            ),
+            FeeProofError::CommittedTransactionsMismatch => {
+                write!(
+                    f,
+                    "Committed transactions are not the state derived from the bead's ancestors"
+                )
+            }
+            FeeProofError::FeeCountMismatch { transactions, fees } => write!(
+                f,
+                "Template has {transactions} transactions but {fees} fees"
+            ),
+            FeeProofError::InvalidMerkleBranch { length } => {
+                write!(f, "Merkle branch sibling is {} bytes, expected 32", length)
+            }
+            FeeProofError::AnchorMismatch { expected, found } => write!(
+                f,
+                "Bead builds on block {} but was checked against state on {}",
+                found, expected
+            ),
+            FeeProofError::MerkleRootMismatch { header, computed } => write!(
+                f,
+                "Committed txids produce merkle root {}, header has {}",
+                computed, header
+            ),
+            FeeProofError::CoinbaseValueOverflow => {
+                write!(f, "Coinbase outputs sum past MAX_MONEY")
+            }
+            FeeProofError::FeeCommitmentMismatch {
+                claimed_fee_sats,
+                derived_fee_sats,
+            } => write!(
+                f,
+                "Bead claims {} satoshis in fees, its coinbase implies {}",
+                claimed_fee_sats, derived_fee_sats
+            ),
+        }
+    }
+}
+impl std::error::Error for FeeProofError {}
