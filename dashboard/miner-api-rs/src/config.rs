@@ -7,6 +7,7 @@ pub struct Config {
     pub scan_interval_secs: u64,
     pub miner_timeout_secs: u64,
     pub max_concurrent_probes: usize,
+    pub cpu_miner_ports: Vec<u16>,
 }
 
 impl Default for Config {
@@ -24,6 +25,7 @@ impl Default for Config {
             scan_interval_secs: 300,
             miner_timeout_secs: 5,
             max_concurrent_probes: 256,
+            cpu_miner_ports: Vec::new(),
         }
     }
 }
@@ -52,6 +54,12 @@ impl Config {
         parse_env!("MINER_TIMEOUT", cfg.miner_timeout_secs, u64);
         parse_env!("MINER_MAX_CONCURRENT", cfg.max_concurrent_probes, usize);
 
+        if let Ok(v) = std::env::var("MINER_CPU_PORTS") {
+            cfg.cpu_miner_ports = v
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u16>().ok())
+                .collect();
+        }
         if let Ok(v) = std::env::var("MINER_API_DB") {
             cfg.db_path = v;
         }
