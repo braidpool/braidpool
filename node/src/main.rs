@@ -559,9 +559,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             let mut job = job;
                             job.clean_jobs = true;
 
+                            // Timestamp when the upstream job is ready to forward, so the
+                            // notifier can log per-miner delivery latency (same as the native
+                            // broadcast path).
+                            let ready_at = std::time::Instant::now();
                             if let Err(e) = notification_tx_for_upstream_jobs
                                 .send(NotifyCmd::SendUpstreamJob {
                                     job_notification: job,
+                                    ready_at,
                                 })
                                 .await
                             {
