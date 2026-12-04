@@ -6,8 +6,8 @@ use bitcoin::consensus::encode::Error;
 use bitcoin::consensus::encode::VarInt;
 use bitcoin::io::{self, Read, Write};
 use bitcoin::CompactTarget;
-use bitcoin::PublicKey;
 use bitcoin::Txid;
+use bitcoin::XOnlyPublicKey;
 use serde::Deserialize;
 use serde::Serialize;
 use std::str::FromStr;
@@ -87,7 +87,7 @@ pub struct CommittedMetadata {
     pub parent_bead_timestamps: TimeVec,
     pub payout_address: String,
     pub start_timestamp: Time,
-    pub comm_pub_key: PublicKey,
+    pub comm_pub_key: XOnlyPublicKey,
     //minimum possible target > which will be the weak target
     pub min_target: CompactTarget,
     //the weaker target locally apart from mainnet target ranging between the mainnet target and
@@ -103,10 +103,7 @@ impl Default for CommittedMetadata {
             parent_bead_timestamps: TimeVec(Vec::new()),
             payout_address: "bc1".to_string(),
             start_timestamp: Time::MIN,
-            comm_pub_key: PublicKey::from_str(
-                "020202020202020202020202020202020202020202020202020202020202020202",
-            )
-            .unwrap(),
+            comm_pub_key: placeholder_xonly_pubkey(),
             min_target: CompactTarget::from_consensus(486604799),
             weak_target: CompactTarget::from_consensus(486604799),
             miner_ip: "127.0.0.1".to_string(),
@@ -124,7 +121,7 @@ impl Encodable for CommittedMetadata {
             .start_timestamp
             .to_consensus_u32()
             .consensus_encode(w)?;
-        let pubkey_bytes = self.comm_pub_key.to_bytes();
+        let pubkey_bytes = self.comm_pub_key.serialize();
         len += pubkey_bytes.consensus_encode(w)?;
         len += self.min_target.consensus_encode(w)?;
         len += self.weak_target.consensus_encode(w)?;
@@ -173,13 +170,14 @@ impl Decodable for CommittedMetadata {
                 "invalid start_timestamp in CommittedMetadata",
             ))
         })?;
-        let comm_pub_key =
-            PublicKey::from_slice(&Vec::<u8>::consensus_decode(r)?).map_err(|_| {
-                Error::from(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid comm_pub_key in CommittedMetadata",
-                ))
-            })?;
+        let mut pubkey_bytes = [0u8; 32];
+        r.read_exact(&mut pubkey_bytes).map_err(Error::from)?;
+        let comm_pub_key = XOnlyPublicKey::from_slice(&pubkey_bytes).map_err(|_| {
+            Error::from(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid x-only comm_pub_key in CommittedMetadata",
+            ))
+        })?;
         let min_target = CompactTarget::consensus_decode(r)?;
         let weak_target = CompactTarget::consensus_decode(r)?;
         let miner_ip = decode_bounded_string(
@@ -199,6 +197,35 @@ impl Decodable for CommittedMetadata {
             miner_ip,
         })
     }
+}
+
+/// BIP341 NUMS point: an x-only key with no known secret, used until beads carry a miner key.
+pub const PLACEHOLDER_XONLY_PUBKEY_HEX: &str =
+    "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
+/// Placeholder `comm_pub_key` for beads this node forms.
+pub fn placeholder_xonly_pubkey() -> XOnlyPublicKey {
+    XOnlyPublicKey::from_str(PLACEHOLDER_XONLY_PUBKEY_HEX)
+        .expect("the BIP341 NUMS point is a valid x-only key")
+}
+
+/// Parse a 32-byte BIP340 x-only key read from storage.
+pub fn parse_xonly_pubkey(bytes: &[u8]) -> Result<XOnlyPublicKey, String> {
+    if bytes.len() != 32 {
+        return Err(format!(
+            "comm_pub_key must be 32 bytes (x-only), got {}",
+            bytes.len()
+        ));
+    }
+    XOnlyPublicKey::from_slice(bytes).map_err(|e| format!("invalid x-only comm_pub_key: {e}"))
+}
+
+/// secp256k1 generator G as BIP340 XOnlyPublicKey
+#[cfg(test)]
+pub const DEFAULT_XONLY_PUBKEY_HEX: &str =
+    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+#[cfg(test)]
+pub fn default_xonly_pubkey() -> XOnlyPublicKey {
+    XOnlyPublicKey::from_str(DEFAULT_XONLY_PUBKEY_HEX).expect("generator G is a valid x-only key")
 }
 
 #[cfg(test)]
