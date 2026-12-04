@@ -1140,77 +1140,96 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               let result_bead: Result<Bead, bitcoin::consensus::encode::Error> = deserialize(&message.data);
                               match result_bead {
                                   Ok(bead) => {
-                                      // Handle the received bead here
-                                      let mut braid_data = braid.write().await;
-                                      let bead_hash = braid_data.compute_bead_hash(&bead);
-                                 info!(bead = ?bead, hash = %bead_hash, "Received bead");
-                                let status = {
-                                          braid_data.extend(&bead)
+                                      // Fetch IBD timestamps before acquiring braid.write(); IBDManager does not read braid.
+                                      let ibd_ts_data = if ibd_spinlock.load(Ordering::SeqCst) {
+                                          let broadcast_ts = bead.uncommitted_metadata.broadcast_timestamp.clone().to_consensus_u32();
+                                          let (ts_tx, ts_rx) = tokio::sync::oneshot::channel();
+                                          if let Err(e) = ibd_command_tx
+                                              .send(IBDCommands::FetchAllTimestamps { sender: ts_tx })
+                                              .await {
+                                              tracing::warn!("Failed to request timestamp map: {:?}", e);
+                                          }
+                                          let timestamp_map = match ts_rx.await {
+                                              Ok(map) => map,
+                                              Err(_) => {
+                                                  tracing::error!("Failed to receive timestamp map");
+                                                  continue;
+                                              }
+                                          };
+                                          Some((broadcast_ts, timestamp_map))
+                                      } else {
+                                          None
                                       };
-                                      if ibd_spinlock.load(Ordering::SeqCst){
-                                         let broadcast_ts = bead.uncommitted_metadata.broadcast_timestamp.clone().to_consensus_u32();
-                                         let (ts_tx, ts_rx) = tokio::sync::oneshot::channel();
-                                         if let Err(e) = ibd_command_tx
-                                             .send(IBDCommands::FetchAllTimestamps { sender: ts_tx })
-                                             .await {
-                                             tracing::warn!("Failed to request timestamp map: {:?}", e);
-                                         }
-                                         let timestamp_map = match ts_rx.await {
-                                             Ok(map) => map,
-                                             Err(_) => {
-                                                 tracing::error!("Failed to receive timestamp map");
-                                                 continue;
-                                             }
-                                         };
-                                           //If the received  bead exceeds the timestamp of ibd completion wrt to a sync node
-                                           if let braid::AddBeadStatus::ParentsNotYetReceived = status {
-                                             //request the parents using request response protocol
-                                             let peer_id = {
-                                                let peer_manager = peer_manager_arc.read().await;
-                                                peer_manager.get_top_k_peers_for_propagation(1)
-                                            };
-                                             if let Some(peer) = peer_id.first() {
-                                                 swarm.behaviour_mut().bead_sync.send_request(
-                                                     &peer,
-                                                     BeadRequest::GetBeads(
-                                                         BeadHashes(
-                                                             bead.committed_metadata
-                                                                 .parents
-                                                                 .clone()
-                                                                 .into_iter()
-                                                                 .collect(),
-                                                         )
-                                                     ),
-                                                 );
-                                             } else {
-                                                 warn!(parent_count = %bead.committed_metadata.parents.len(), "Insufficient peers for bead sync");
-                                             }
-                                         } else if let braid::AddBeadStatus::InvalidBead = status {
-                                             // update the peer manager about the invalid bead
-                                             {
-                                                let mut peer_manager = peer_manager_arc.write().await;
-                                                peer_manager.penalize_for_invalid_bead(&message.source);
-                                             }
-                                         } else if let braid::AddBeadStatus::BeadAdded { promoted_orphans}= &status {
-                                            if !args.audit {
-                                                if let Err(error) = node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), &db_tx).await {
-                                                    error!(error = %error, bead_hash = ?compute_block_hash(&bead.block_header, braid_data.network), "Failed to persist bead");
-                                                    continue;
-                                                }
-                                                {
-                                                    let mut peer_manager = peer_manager_arc.write().await;
-                                                    peer_manager.update_score(&message.source, 1.0);
-                                                }
-                                                let res =  dashboard_notifier.new_bead.send(Some(bead));
-                                                    match res {
-                                                        Ok(_) => {
-                                                            debug!("Notification sent to dashboard notification sender from peer");
-                                                        }
-                                                        Err(error) => {
-                                                            debug!("No dashboard subscriber for new bead notification - {error}");
-                                                    }
-                                                }
-                                            }
+                                      // Keep braid.write() held through extend() and persist_added_bead() so db_tx enqueue preserves parent-before-child order.
+                                      let mut persist_failed = false;
+                                      let status = {
+                                          let mut braid_data = braid.write().await;
+                                          let bead_hash = braid_data.compute_bead_hash(&bead);
+                                          info!(bead = ?bead, hash = %bead_hash, "Received bead");
+                                          let status = braid_data.extend(&bead);
+                                          if let braid::AddBeadStatus::BeadAdded { promoted_orphans } = &status {
+                                              if ibd_ts_data.is_none() || !args.audit {
+                                                  if let Err(error) = node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), &db_tx).await {
+                                                      let msg = if ibd_ts_data.is_some() {
+                                                          "Failed to persist bead"
+                                                      } else {
+                                                          "Failed to persist bead (GetAllBeads)"
+                                                      };
+                                                      error!(error = %error, bead_hash = ?compute_block_hash(&bead.block_header, braid_data.network), "{msg}");
+                                                      persist_failed = true;
+                                                  }
+                                              }
+                                          }
+                                          status
+                                      };
+                                      if persist_failed {
+                                          continue;
+                                      }
+                                      if let braid::AddBeadStatus::ParentsNotYetReceived = status {
+                                          //request the parents using request response protocol
+                                          let peer_id = {
+                                              let peer_manager = peer_manager_arc.read().await;
+                                              peer_manager.get_top_k_peers_for_propagation(1)
+                                          };
+                                          if let Some(peer) = peer_id.first() {
+                                              swarm.behaviour_mut().bead_sync.send_request(
+                                                  &peer,
+                                                  BeadRequest::GetBeads(
+                                                      BeadHashes(
+                                                          bead.committed_metadata
+                                                              .parents
+                                                              .clone()
+                                                              .into_iter()
+                                                              .collect(),
+                                                      )
+                                                  ),
+                                              );
+                                          } else {
+                                              warn!(parent_count = %bead.committed_metadata.parents.len(), "Insufficient peers for bead sync");
+                                          }
+                                      } else if let braid::AddBeadStatus::InvalidBead = status {
+                                          // update the peer manager about the invalid bead
+                                          {
+                                              let mut peer_manager = peer_manager_arc.write().await;
+                                              peer_manager.penalize_for_invalid_bead(&message.source);
+                                          }
+                                      } else if let braid::AddBeadStatus::BeadAdded { .. } = &status {
+                                          if let Some((broadcast_ts, timestamp_map)) = ibd_ts_data {
+                                              if !args.audit {
+                                                  {
+                                                      let mut peer_manager = peer_manager_arc.write().await;
+                                                      peer_manager.update_score(&message.source, 1.0);
+                                                  }
+                                                  let res = dashboard_notifier.new_bead.send(Some(bead));
+                                                  match res {
+                                                      Ok(_) => {
+                                                          debug!("Notification sent to dashboard notification sender from peer");
+                                                      }
+                                                      Err(error) => {
+                                                          debug!("No dashboard subscriber for new bead notification - {error}");
+                                                      }
+                                                  }
+                                              }
                                          for (sync_peer, ibd_ts) in timestamp_map.iter() {
                                              let threshold = *ibd_ts + LATENCY_ALPHA * 10;
                                              let sync_peer_id = match sync_peer.parse::<PeerId>() {
@@ -1256,49 +1275,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             continue;
                                         }
                                         }
-                                    }
-                                }
-                                else{
-                                    if let braid::AddBeadStatus::ParentsNotYetReceived = status {
-                                        //request the parents using request response protocol
-                                        let peer_id = {
-                                            let peer_manager = peer_manager_arc.read().await;
-                                            peer_manager.get_top_k_peers_for_propagation(1)
-                                        };
-                                        if let Some(peer) = peer_id.first() {
-                                            swarm.behaviour_mut().bead_sync.send_request(
-                                                &peer,
-                                                BeadRequest::GetBeads(
-                                                    BeadHashes(
-                                                        bead.committed_metadata
-                                                            .parents
-                                                            .clone()
-                                                            .into_iter()
-                                                            .collect(),
-                                                    )
-                                                ),
-                                            );
-                                        } else {
-                                            warn!(parent_count = %bead.committed_metadata.parents.len(), "Insufficient peers for bead sync");
-                                        }
-                                    } else if let braid::AddBeadStatus::InvalidBead = status {
-                                        // update the peer manager about the invalid bead
-                                        {
-                                            let mut peer_manager = peer_manager_arc.write().await;
-                                            peer_manager.penalize_for_invalid_bead(&message.source);
-                                        }
-                                    } else if let braid::AddBeadStatus::BeadAdded { promoted_orphans } = &status {
-                                        if let Err(error) = node::db::persist_added_bead(&braid_data, &bead, promoted_orphans.iter(), &db_tx).await {
-                                            error!(error = %error, bead_hash = ?compute_block_hash(&bead.block_header, braid_data.network), "Failed to persist bead (GetAllBeads)");
-                                            continue;
-                                        }
-                                        // update score of the peer
-                                        {
-                                            let mut peer_manager = peer_manager_arc.write().await;
-                                            peer_manager.update_score(&message.source, 1.0);
-                                        }
-                                    }
-                                }
+                                          } else {
+                                              // update score of the peer
+                                              {
+                                                  let mut peer_manager = peer_manager_arc.write().await;
+                                                  peer_manager.update_score(&message.source, 1.0);
+                                              }
+                                          }
+                                      }
 
                                   }
                                   Err(e) => {
