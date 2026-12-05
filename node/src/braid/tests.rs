@@ -1,6 +1,8 @@
 use super::AddBeadStatus;
 use super::Bead;
 use super::Braid;
+use super::OrphanPool;
+use super::DEFAULT_MAX_ORPHAN_BEADS;
 use crate::braid::consensus_functions::check_cohort;
 use crate::braid::consensus_functions::cohort;
 use crate::braid::consensus_functions::cohort_head;
@@ -18,6 +20,7 @@ use crate::config::PoolNetwork;
 use crate::utils::compute_block_hash;
 use crate::utils::test_utils::test_utility_functions::loading_braid_from_file;
 use crate::utils::test_utils::test_utility_functions::*;
+use crate::utils::BeadHash;
 use bitcoin::BlockHash;
 use num::BigUint;
 use std::collections::HashMap;
@@ -33,7 +36,7 @@ pub fn test_extend_functionality() {
         beads: vec![test_bead_0.clone()],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([0]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([(
@@ -292,7 +295,7 @@ pub fn test_orphan_beads_functinality() {
         beads: vec![test_bead_0.clone()],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([0]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([(
@@ -387,7 +390,7 @@ pub fn test_genesis1() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -450,7 +453,7 @@ pub fn test_genesis2() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -521,7 +524,7 @@ pub fn test_genesis3() {
         ],
         genesis_beads: HashSet::from([0, 1, 2]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -634,7 +637,7 @@ pub fn test_tips1() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -712,7 +715,7 @@ pub fn test_tips2() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -836,7 +839,7 @@ pub fn test_tips3() {
         ],
         genesis_beads: HashSet::from([0, 1, 2]),
         tips: HashSet::from([3, 4, 5]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -970,7 +973,7 @@ pub fn test_reverse() {
         ],
         genesis_beads: HashSet::from([0, 1, 2]),
         tips: HashSet::from([3, 4, 5]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -1109,7 +1112,7 @@ pub fn test_cohorts_parents_1() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -1275,7 +1278,7 @@ pub fn test_highest_work_path_1() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -1370,7 +1373,7 @@ pub fn test_diamond_path_highest_work() {
         ],
         genesis_beads: HashSet::from([0]),
         tips: HashSet::from([3]),
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         cohorts: vec![Cohort(HashSet::from([0]))],
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
@@ -1763,7 +1766,7 @@ fn test_extend_function() {
             tips: genesis_set.clone(),
             cohorts: vec![Cohort(genesis_set.clone())],
             cohort_tips: vec![genesis_set.clone()],
-            orphan_beads: Vec::new(),
+            orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
             genesis_beads: genesis_set,
             bead_index_mapping,
             network: PoolNetwork::Cpunet,
@@ -1858,7 +1861,7 @@ fn test_get_beads_after() {
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
         cohort_tips: vec![genesis_set.clone()],
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         genesis_beads: genesis_set,
         bead_index_mapping,
         network: PoolNetwork::Cpunet,
@@ -1983,7 +1986,7 @@ fn test_get_beads_after_diamond_structure() {
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
         cohort_tips: vec![genesis_set.clone()],
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         genesis_beads: genesis_set,
         bead_index_mapping,
         network: PoolNetwork::Cpunet,
@@ -2099,7 +2102,7 @@ fn test_get_beads_after_complex_braid() {
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
         cohort_tips: vec![genesis_set.clone()],
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         genesis_beads: genesis_set,
         bead_index_mapping,
         network: PoolNetwork::Cpunet,
@@ -2196,7 +2199,7 @@ fn test_get_beads_after_edge_cases() {
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
         cohort_tips: vec![genesis_set.clone()],
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         genesis_beads: genesis_set,
         bead_index_mapping,
         network: PoolNetwork::Cpunet,
@@ -2304,7 +2307,7 @@ fn test_get_beads_after_multiple_tips() {
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
         cohort_tips: vec![genesis_set.clone()],
-        orphan_beads: Vec::new(),
+        orphan_beads: OrphanPool::new(DEFAULT_MAX_ORPHAN_BEADS),
         genesis_beads: genesis_set,
         bead_index_mapping,
         network: PoolNetwork::Cpunet,
@@ -2519,4 +2522,235 @@ fn test_get_beads_after_returns_parents_before_children() {
             seen.insert(*hash);
         }
     }
+}
+
+/// A long chain of orphans that arrives child-first must be promoted without
+/// recursing once per bead, which used to overflow the stack (#532). The
+/// promoted beads must come back parent-before-child.
+#[test]
+fn test_extend_promotes_long_orphan_chain() {
+    const CHAIN_LEN: usize = 2_000;
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+
+    let mut chain = Vec::with_capacity(CHAIN_LEN);
+    let mut parent = compute_block_hash(&genesis.block_header, braid.network);
+    for _ in 0..CHAIN_LEN {
+        let mut bead = emit_bead();
+        bead.committed_metadata.parents.push(parent);
+        parent = compute_block_hash(&bead.block_header, braid.network);
+        chain.push(bead);
+    }
+
+    // Everything but the root arrives child-first and is parked.
+    for bead in chain[1..].iter().rev() {
+        assert!(matches!(
+            braid.extend(bead),
+            AddBeadStatus::ParentsNotYetReceived
+        ));
+    }
+    assert_eq!(braid.orphan_beads.len(), CHAIN_LEN - 1);
+
+    // The root connects the whole chain.
+    let mut seen: HashSet<BeadHash> = braid.bead_index_mapping.keys().copied().collect();
+    seen.insert(braid.compute_bead_hash(&chain[0]));
+    match braid.extend(&chain[0]) {
+        AddBeadStatus::BeadAdded { promoted_orphans } => {
+            assert_eq!(promoted_orphans.len(), CHAIN_LEN - 1);
+            for bead in &promoted_orphans {
+                for parent in &bead.committed_metadata.parents {
+                    assert!(seen.contains(parent), "child promoted before its parent");
+                }
+                assert!(seen.insert(braid.compute_bead_hash(bead)));
+            }
+        }
+        other => panic!("expected BeadAdded, got {:?}", other),
+    }
+    assert!(braid.orphan_beads.is_empty());
+    assert_eq!(braid.beads.len(), CHAIN_LEN + 1);
+}
+
+/// Replaying an orphan parks it only once, and it is promoted once when its
+/// parent arrives.
+#[test]
+fn test_extend_deduplicates_orphans() {
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+
+    let mut parent = emit_bead();
+    parent
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&genesis.block_header, braid.network));
+    let mut orphan = emit_bead();
+    orphan
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&parent.block_header, braid.network));
+
+    for _ in 0..100 {
+        assert!(matches!(
+            braid.extend(&orphan),
+            AddBeadStatus::ParentsNotYetReceived
+        ));
+    }
+    assert_eq!(braid.orphan_beads.len(), 1);
+
+    match braid.extend(&parent) {
+        AddBeadStatus::BeadAdded { promoted_orphans } => {
+            assert_eq!(promoted_orphans.len(), 1);
+        }
+        other => panic!("expected BeadAdded, got {:?}", other),
+    }
+    assert!(braid.orphan_beads.is_empty());
+}
+
+/// At capacity the pool evicts the oldest parked bead, and the evicted bead is
+/// dropped from the waiting-on index too.
+#[test]
+fn test_orphan_pool_evicts_oldest_at_capacity() {
+    let missing = compute_block_hash(&emit_bead().block_header, PoolNetwork::Cpunet);
+    let park_one = |pool: &mut OrphanPool| -> BeadHash {
+        let mut orphan = emit_bead();
+        orphan.committed_metadata.parents.push(missing);
+        let hash = compute_block_hash(&orphan.block_header, PoolNetwork::Cpunet);
+        assert!(pool.park(hash, orphan, &[missing]));
+        hash
+    };
+
+    let mut pool = OrphanPool::new(2);
+    let first = park_one(&mut pool);
+    let second = park_one(&mut pool);
+    let third = park_one(&mut pool);
+    assert_eq!(pool.len(), 2);
+    assert!(!pool.contains(&first));
+    assert!(pool.contains(&second) && pool.contains(&third));
+    assert_eq!(
+        pool.take_waiting_on(&missing),
+        HashSet::from([second, third])
+    );
+
+    // A capacity of zero is clamped to one.
+    let mut one = OrphanPool::new(0);
+    assert_eq!(one.capacity(), 1);
+    let first = park_one(&mut one);
+    let second = park_one(&mut one);
+    assert!(!one.contains(&first));
+    assert!(one.contains(&second));
+}
+
+/// The braid's orphan pool never grows past `DEFAULT_MAX_ORPHAN_BEADS`; the
+/// oldest orphans are dropped first.
+#[test]
+fn test_orphan_beads_are_capped() {
+    const EXTRA: usize = 10;
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis], PoolNetwork::Cpunet);
+    let missing_parent = compute_block_hash(&emit_bead().block_header, braid.network);
+
+    let mut hashes = Vec::with_capacity(DEFAULT_MAX_ORPHAN_BEADS + EXTRA);
+    for _ in 0..DEFAULT_MAX_ORPHAN_BEADS + EXTRA {
+        let mut orphan = emit_bead();
+        orphan.committed_metadata.parents.push(missing_parent);
+        assert!(matches!(
+            braid.extend(&orphan),
+            AddBeadStatus::ParentsNotYetReceived
+        ));
+        hashes.push(braid.compute_bead_hash(&orphan));
+    }
+
+    assert_eq!(braid.orphan_beads.len(), DEFAULT_MAX_ORPHAN_BEADS);
+    assert!(hashes[..EXTRA]
+        .iter()
+        .all(|hash| !braid.orphan_beads.contains(hash)));
+    assert!(hashes[EXTRA..]
+        .iter()
+        .all(|hash| braid.orphan_beads.contains(hash)));
+}
+
+/// An orphan missing two parents stays parked when the first arrives and is
+/// promoted exactly once when the second does.
+#[test]
+fn test_orphan_with_two_missing_parents_promoted_once() {
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+    let genesis_hash = compute_block_hash(&genesis.block_header, braid.network);
+
+    let mut parent_a = emit_bead();
+    parent_a.committed_metadata.parents.push(genesis_hash);
+    let mut parent_b = emit_bead();
+    parent_b.committed_metadata.parents.push(genesis_hash);
+
+    let mut orphan = emit_bead();
+    orphan
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&parent_a.block_header, braid.network));
+    orphan
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&parent_b.block_header, braid.network));
+    let orphan_hash = braid.compute_bead_hash(&orphan);
+
+    assert!(matches!(
+        braid.extend(&orphan),
+        AddBeadStatus::ParentsNotYetReceived
+    ));
+
+    match braid.extend(&parent_a) {
+        AddBeadStatus::BeadAdded { promoted_orphans } => assert!(promoted_orphans.is_empty()),
+        other => panic!("expected BeadAdded, got {:?}", other),
+    }
+    assert!(braid.orphan_beads.contains(&orphan_hash));
+
+    match braid.extend(&parent_b) {
+        AddBeadStatus::BeadAdded { promoted_orphans } => {
+            assert_eq!(promoted_orphans.len(), 1);
+            assert_eq!(braid.compute_bead_hash(&promoted_orphans[0]), orphan_hash);
+        }
+        other => panic!("expected BeadAdded, got {:?}", other),
+    }
+    assert!(braid.orphan_beads.is_empty());
+    assert_eq!(braid.beads.len(), 4);
+}
+
+/// The bead hash covers only the header, so a copy of a bead with a made-up
+/// parent can be parked first. It must not block the real bead, or the
+/// children waiting on it.
+#[test]
+fn test_parked_copy_with_fake_parent_does_not_block_real_bead() {
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+
+    let mut real = emit_bead();
+    real.committed_metadata
+        .parents
+        .push(compute_block_hash(&genesis.block_header, braid.network));
+    let mut fake = real.clone();
+    fake.committed_metadata.parents =
+        vec![compute_block_hash(&emit_bead().block_header, braid.network)];
+    let real_hash = braid.compute_bead_hash(&real);
+    assert_eq!(braid.compute_bead_hash(&fake), real_hash);
+
+    let mut child = emit_bead();
+    child.committed_metadata.parents.push(real_hash);
+
+    assert!(matches!(
+        braid.extend(&fake),
+        AddBeadStatus::ParentsNotYetReceived
+    ));
+    assert!(matches!(
+        braid.extend(&child),
+        AddBeadStatus::ParentsNotYetReceived
+    ));
+
+    match braid.extend(&real) {
+        AddBeadStatus::BeadAdded { promoted_orphans } => {
+            assert_eq!(promoted_orphans.len(), 1);
+            assert_eq!(promoted_orphans[0].block_header, child.block_header);
+        }
+        other => panic!("expected BeadAdded, got {:?}", other),
+    }
+    assert!(braid.orphan_beads.is_empty());
+    assert_eq!(braid.beads.len(), 3);
 }
