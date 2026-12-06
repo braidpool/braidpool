@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
@@ -40,6 +40,9 @@ const DEFAULT_VERSION_ROLLING_MASK: u32 = 0x1FFFE000; // BIP 310 default mask
 const UPSTREAM_EXTRANONCE1_SIZE: usize = 4; // Standard upstream extranonce1 size
 const COMMITMENT_HISTORY_SIZE: usize = 5; // Number of historical commitments to track
 const REGTEST_SHARE_DIFFICULTY: f64 = 0.01; // Difficulty for the regtest testing network
+
+// Match the in-flight history of 20 jobs at a 150 ms bead interval.
+const PREVIOUS_TIP_GRACE_PERIOD: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct BlockSubmissionRequest {
@@ -545,6 +548,7 @@ impl DownstreamClient {
         upstream_share_tx: Option<mpsc::Sender<crate::upstream_pool::UpstreamShare>>,
         upstream_difficulty: Option<f64>,
     ) -> Result<StratumResponses, StratumErrors> {
+        let received_at = Instant::now();
         let connection_id_hex = format!("{:x}", self.connection_id());
         let param_array = match submit_work_params.as_array() {
             Some(param_array) => param_array,
@@ -684,7 +688,9 @@ impl DownstreamClient {
             let job_mapping = global_job_store.lock().await;
 
             // Try string lookup first (upstream jobs)
-            if let Ok((job, tid)) = job_mapping.get_by_string_job_id(job_id_str) {
+            let (job, template_id) = if let Ok((job, tid)) =
+                job_mapping.get_by_string_job_id(job_id_str)
+            {
                 debug!(
                     jobid = job_id_str,
                     mode = "upstream",
@@ -731,7 +737,25 @@ impl DownstreamClient {
                     }
                 };
                 (job, templateid)
+            };
+
+            if !job.is_upstream_job
+                && job_mapping.is_local_job_stale(job.blocktemplate.previousblockhash, received_at)
+            {
+                warn!(
+                    connection_id = %connection_id_hex,
+                    job_id = %job_id_str,
+                    job_prev_blockhash = %job.blocktemplate.previousblockhash,
+                    "Rejecting stale share: job is outside the previous tip grace period"
+                );
+                self.share_counters.stale += 1;
+                return Err(StratumErrors::MiningJobNotFound {
+                    job_id: None,
+                    template_id: Some(template_id),
+                });
             }
+
+            (job, template_id)
         };
 
         if submitted_job.is_upstream_job {
@@ -2119,6 +2143,8 @@ pub struct GlobalJobStore {
     job_id_to_template: HashMap<u64, TemplateId>,
     next_job_id: u64,
     capacity: usize,
+    local_tip: Option<BlockHash>,
+    previous_local_tip: Option<(BlockHash, Instant)>,
 }
 
 impl GlobalJobStore {
@@ -2128,6 +2154,8 @@ impl GlobalJobStore {
             job_id_to_template: HashMap::new(),
             next_job_id: 0,
             capacity: capacity.max(1),
+            local_tip: None,
+            previous_local_tip: None,
         }
     }
 
@@ -2254,6 +2282,23 @@ impl GlobalJobStore {
             .filter(|(_, tid)| **tid == *template_id)
             .map(|(&id, _)| id)
             .max()
+    }
+
+    /// Start the previous tip's grace period when a Bitcoin template changes tips.
+    pub(crate) fn update_local_tip(&mut self, tip: BlockHash, observed_at: Instant) {
+        if self.local_tip != Some(tip) {
+            self.previous_local_tip = self
+                .local_tip
+                .replace(tip)
+                .map(|previous_tip| (previous_tip, observed_at + PREVIOUS_TIP_GRACE_PERIOD));
+        }
+    }
+
+    fn is_local_job_stale(&self, job_tip: BlockHash, received_at: Instant) -> bool {
+        self.local_tip.is_some_and(|tip| job_tip != tip)
+            && !self
+                .previous_local_tip
+                .is_some_and(|(tip, deadline)| job_tip == tip && received_at < deadline)
     }
 }
 
@@ -2742,7 +2787,6 @@ impl Notifier {
                             continue;
                         }
                     }
-                    let current_template_id = latest_template_id.lock().await.clone();
                     let connection_entry = {
                         let current_downstream_mapping = downstream_connection_map.read().await;
                         current_downstream_mapping
@@ -2761,6 +2805,17 @@ impl Notifier {
                     };
                     let connection_id_hex = format!("{:x}", connection_entry.connection_id);
 
+                    let (current_template_id, latest_template, latest_template_merkle_branch) = {
+                        // Match the template consumer's lock order to read one snapshot.
+                        let id_guard = latest_template_id.lock().await;
+                        let template_guard = latest_template_arc.lock().await;
+                        let merkle_guard = latest_template_merkle_branch_arc.lock().await;
+                        (
+                            id_guard.clone(),
+                            template_guard.clone(),
+                            merkle_guard.clone(),
+                        )
+                    };
                     let is_empty_template = match current_template_id {
                         TemplateId::Braidpool(0) => true,
                         TemplateId::Upstream(ref s) if s == "0" => true,
@@ -2775,13 +2830,6 @@ impl Notifier {
                         continue; // Skip but keep notifier running
                     }
 
-                    // Hold both locks simultaneously (same order as ipc_template_consumer)
-                    // so the (template, merkle-branch) pair is always consistent.
-                    let (latest_template, latest_template_merkle_branch) = {
-                        let template_guard = latest_template_arc.lock().await;
-                        let merkle_guard = latest_template_merkle_branch_arc.lock().await;
-                        (template_guard.clone(), merkle_guard.clone())
-                    };
                     if latest_template.transactions.is_empty() {
                         warn!(
                             "Empty template for {}, will receive next upstream job",
@@ -5110,6 +5158,58 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_previous_tip_share_respects_grace_period() {
+        for (superseded_for, accepted, stale) in
+            [(Duration::ZERO, 1, 0), (PREVIOUS_TIP_GRACE_PERIOD, 0, 1)]
+        {
+            let (map, job_id, swarm) = job_store_with_entry().await;
+            let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+            client.authorized = true;
+            client.extranonce1 = hex::decode("000000009495ac08").unwrap();
+            let (submission_tx, mut submission_rx) = mpsc::unbounded_channel();
+            client.block_submission_tx = Some(submission_tx);
+
+            let previous_tip = {
+                let mut store = map.lock().await;
+                let job = store.get_by_job_id(job_id).unwrap();
+                let previous_tip = job.blocktemplate.previousblockhash;
+                let now = Instant::now();
+                store.update_local_tip(previous_tip, now);
+                // The tip can change before the new job is stored or sent to miners.
+                store.update_local_tip(BlockHash::all_zeros(), now - superseded_for);
+                previous_tip
+            };
+
+            let params = json!([
+                "bitaxe",
+                job_id.to_string(),
+                "0000000003000000",
+                "68df7e33",
+                "00000003"
+            ]);
+            let result = client
+                .handle_submit(&params, map, 1, swarm, None, None, None)
+                .await;
+            if stale == 1 {
+                assert!(matches!(
+                    result,
+                    Err(StratumErrors::MiningJobNotFound { .. })
+                ));
+                assert!(matches!(
+                    submission_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+            } else {
+                let submission = submission_rx.try_recv().unwrap();
+                assert_eq!(submission.header.prev_blockhash, previous_tip);
+            }
+            assert_eq!(client.share_counters.accepted, accepted);
+            assert_eq!(client.share_counters.stale, stale);
+            assert_eq!(client.share_counters.invalid, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn test_share_counter_unauthorized_submit_counts_invalid() {
         // authorized stays false (default) — the auth gate rejects before params
         // are parsed, so valid-looking params ensure the only failure is the auth check.
@@ -5235,6 +5335,129 @@ mod test {
 #[cfg(test)]
 mod global_job_store_tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "The IPC consumer accepts Arc-wrapped Cap'n Proto templates on its local task."
+    )]
+    async fn ipc_templates_update_tip_before_job_dispatch() {
+        use crate::ipc::client::{
+            BlockTemplate as IpcBlockTemplate, BlockTemplateComponents, CoinbaseTemplate,
+        };
+
+        struct TemplateStub;
+        impl crate::mining_capnp::block_template::Server for TemplateStub {}
+
+        let (template_tx, template_rx) = mpsc::channel(2);
+        let (notify_tx, mut notify_rx) = mpsc::channel(2);
+        let first_tip = BlockHash::from_byte_array([1; 32]);
+        let second_tip = BlockHash::from_byte_array([2; 32]);
+        for tip in [first_tip, second_tip] {
+            let block = bitcoin::Block {
+                header: BlockHeader {
+                    version: bitcoin::block::Version::TWO,
+                    prev_blockhash: tip,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 0,
+                    bits: bitcoin::CompactTarget::from_consensus(0x207fffff),
+                    nonce: 0,
+                },
+                txdata: vec![],
+            };
+            let ipc_template = IpcBlockTemplate {
+                template_interface: capnp_rpc::new_client(TemplateStub),
+                components: BlockTemplateComponents {
+                    header: vec![],
+                    coinbase: CoinbaseTemplate {
+                        version: 0,
+                        sequence: 0,
+                        script_sig_prefix: vec![],
+                        witness: None,
+                        block_reward_remaining: 0,
+                        required_outputs: vec![],
+                        lock_time: 0,
+                    },
+                    fees: vec![],
+                    coinbase_merkle_path: vec![tip.to_byte_array().to_vec()],
+                    block_hex: vec![],
+                },
+                processed_block_hex: Some(serialize(&block)),
+            };
+            template_tx.try_send(Arc::new(ipc_template)).unwrap();
+        }
+        drop(template_tx);
+
+        let mut latest_template = Arc::new(Mutex::new(BlockTemplate::default()));
+        let mut latest_branch = Arc::new(Mutex::new(Vec::new()));
+        let latest_id = Arc::new(Mutex::new(TemplateId::default()));
+        let template_cache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let job_store = Arc::new(Mutex::new(GlobalJobStore::new(20)));
+        crate::ipc_template_consumer(
+            template_rx,
+            notify_tx,
+            &mut latest_template,
+            &mut latest_branch,
+            Arc::clone(&template_cache),
+            Arc::clone(&latest_id),
+            Arc::clone(&job_store),
+        )
+        .await
+        .unwrap();
+
+        for tip in [first_tip, second_tip] {
+            let Some(NotifyCmd::SendToAll {
+                template,
+                template_id,
+                merkle_branch_coinbase,
+            }) = notify_rx.recv().await
+            else {
+                panic!("expected a template notification");
+            };
+            assert_eq!(template.previousblockhash, tip);
+            assert_eq!(merkle_branch_coinbase, [tip.to_byte_array().to_vec()]);
+            assert!(template_cache.lock().await.contains_key(&template_id));
+            if tip == second_tip {
+                assert_eq!(*latest_id.lock().await, template_id);
+                assert_eq!(latest_template.lock().await.previousblockhash, tip);
+                assert_eq!(*latest_branch.lock().await, merkle_branch_coinbase);
+            }
+        }
+        let store = job_store.lock().await;
+        assert!(store.jobs.is_empty());
+        assert_eq!(store.local_tip, Some(second_tip));
+        assert_eq!(
+            store.previous_local_tip.map(|(tip, _)| tip),
+            Some(first_tip)
+        );
+    }
+
+    #[test]
+    fn local_tip_grace_starts_only_when_the_hash_changes() {
+        let mut store = GlobalJobStore::new(3);
+        let first_tip = BlockHash::from_byte_array([1; 32]);
+        let second_tip = BlockHash::from_byte_array([2; 32]);
+        let third_tip = BlockHash::from_byte_array([3; 32]);
+        let start = Instant::now();
+        let tip_change = start + Duration::from_secs(600);
+        let deadline = tip_change + PREVIOUS_TIP_GRACE_PERIOD;
+
+        store.update_local_tip(first_tip, start);
+        assert!(!store.is_local_job_stale(first_tip, tip_change));
+
+        store.update_local_tip(second_tip, tip_change);
+        let before_deadline = deadline - Duration::from_millis(1);
+        assert!(!store.is_local_job_stale(first_tip, before_deadline));
+
+        store.update_local_tip(second_tip, before_deadline);
+        assert!(store.is_local_job_stale(first_tip, deadline));
+        assert!(!store.is_local_job_stale(second_tip, deadline));
+
+        store.update_local_tip(third_tip, before_deadline);
+        assert!(store.is_local_job_stale(first_tip, before_deadline));
+        assert!(!store.is_local_job_stale(second_tip, before_deadline));
+        assert!(!store.is_local_job_stale(third_tip, before_deadline));
+    }
 
     fn dummy_job() -> Arc<JobDetails> {
         Arc::new(JobDetails {
