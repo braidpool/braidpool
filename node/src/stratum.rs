@@ -1841,10 +1841,20 @@ impl DownstreamClient {
         #[allow(unused)]
         let minimum_difficulty = config_map.get("minimum-difficulty.value").or(None);
         //Rollable version bits required by downstream
-        let version_rolling_mask = config_map.get("version-rolling.mask").or(None);
+        // BIP310: the mask is optional and defaults to the full mask "ffffffff".
+        let default_version_rolling_mask = json!("ffffffff");
+        // Version-rolling params count only when the miner requests the extension.
+        let version_rolling_requested = feature_names.iter().any(|f| f == "version-rolling");
+        let version_rolling_mask = match config_map.get("version-rolling.mask") {
+            Some(mask) if version_rolling_requested => Some(mask),
+            None if version_rolling_requested => Some(&default_version_rolling_mask),
+            _ => None,
+        };
         //Minimum bits rollable of version
-        let version_rolling_min_bit_count =
-            config_map.get("version-rolling.min-bit-count").or(None);
+        let version_rolling_min_bit_count = config_map
+            .get("version-rolling.min-bit-count")
+            .filter(|_| version_rolling_requested);
+        let mut rollable_version_bits = None;
         if let Some(mask_value) = version_rolling_mask {
             let mut mask_bytes: [u8; 4] = [0u8; 4];
             let version_rolling_mask_str = match mask_value.as_str() {
@@ -1864,45 +1874,44 @@ impl DownstreamClient {
                 }
             };
             //Intersecting with the bits provided by the pool and miner's suggested one
-            let final_rollable_version_bits = u32::from_be_bytes(mask_bytes) & 0x1FFFE000;
             // `0x1FFFE000` is a reasonable default as it allows all 16 version bits to be used in `hex`
-            self.version_rolling_mask = Some(format!("{:08x}", final_rollable_version_bits));
-            info!(
-                "Set version_rolling_mask: {:08x}",
-                final_rollable_version_bits
-            );
+            rollable_version_bits = Some(u32::from_be_bytes(mask_bytes) & 0x1FFFE000);
         }
+        // BIP310 defines `version-rolling.min-bit-count` as an integer >= 0.
+        let mut min_bit_count = None;
         if let Some(min_bit_count_value) = version_rolling_min_bit_count {
-            let mut mask_bytes: [u8; 4] = [0u8; 4];
-            let version_rolling_min_bit_count_str = match min_bit_count_value.as_str() {
-                Some(s) => s,
+            match min_bit_count_value
+                .as_u64()
+                .and_then(|count| u32::try_from(count).ok())
+            {
+                Some(count) => min_bit_count = Some(count),
                 None => {
                     return Err(StratumErrors::VersionrollingMinBitCountHexParseError {
-                        error: "version-rolling.min-bit-count is not a string".to_string(),
+                        error: "version-rolling.min-bit-count is not a non-negative integer"
+                            .to_string(),
                     });
                 }
-            };
-            match hex::decode_to_slice(version_rolling_min_bit_count_str, &mut mask_bytes) {
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(StratumErrors::VersionrollingMinBitCountHexParseError {
-                        error: error.to_string(),
-                    });
-                }
-            };
-            self.version_rolling_min_bit = Some(u32::from_be_bytes(mask_bytes));
+            }
         }
+        // Save only once the whole request is valid, so the state matches this reply.
+        self.version_rolling_mask = rollable_version_bits.map(|bits| format!("{:08x}", bits));
+        self.version_rolling_min_bit = min_bit_count;
         self.channel_configured = true;
+        // version-rolling is true only when it was requested and a mask was negotiated.
+        let mut result = json!({
+            "minimum-difficulty": false,
+            "version-rolling": self.version_rolling_mask.is_some(),
+        });
+        if let Some(mask) = &self.version_rolling_mask {
+            info!("Set version_rolling_mask: {}", mask);
+            result["version-rolling.mask"] = json!(mask);
+            result["version-rolling.min-bit-count"] =
+                json!(self.version_rolling_min_bit.unwrap_or(0));
+        }
         Ok(StratumResponses::StandardResponse {
             std_response: StandardResponse {
                 id: Some(client_request_id),
-                result: Some(json!({
-                    "minimum-difficulty":false,
-                    "version-rolling": true,
-                    "version-rolling.mask":self.version_rolling_mask.clone().unwrap_or("1fffe000".to_string()),
-                    "version-rolling.min-bit-count":self.version_rolling_min_bit.unwrap_or(0)
-
-                })),
+                result: Some(result),
                 error: None,
             },
         })
@@ -5229,6 +5238,177 @@ mod test {
         );
 
         drop(kept_streams);
+    }
+
+    #[tokio::test]
+    async fn test_configure_accepts_integer_min_bit_count() {
+        // The request from the BIP310 example: min-bit-count is an integer.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a BIP310 configure request should be accepted");
+
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], true);
+                assert_eq!(result["version-rolling.mask"], "1fffe000");
+                assert_eq!(result["version-rolling.min-bit-count"], 2);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+        assert_eq!(client.version_rolling_mask.as_deref(), Some("1fffe000"));
+    }
+
+    #[tokio::test]
+    async fn test_configure_with_bad_min_bit_count_leaves_mask_unset() {
+        // BIP310 sends an integer, so the hex string form is rejected.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": "00000002"
+            }
+        ]);
+
+        assert!(client.handle_configure(&request, 1, None).await.is_err());
+        // A rejected configure must not leave version rolling on.
+        assert_eq!(client.version_rolling_mask, None);
+        assert_eq!(client.version_rolling_min_bit, None);
+    }
+
+    #[tokio::test]
+    async fn test_configure_without_mask_uses_bip310_default() {
+        // BIP310: a missing mask defaults to "ffffffff".
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            { "version-rolling.min-bit-count": 2 }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a configure request without a mask should be accepted");
+
+        // ffffffff & 0x1FFFE000, the same mask the reply sends to the miner.
+        assert_eq!(client.version_rolling_mask.as_deref(), Some("1fffe000"));
+        assert_eq!(client.version_rolling_min_bit, Some(2));
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], true);
+                assert_eq!(result["version-rolling.mask"], "1fffe000");
+                assert_eq!(result["version-rolling.min-bit-count"], 2);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_configure_replies_with_negotiated_mask() {
+        // The reply mask must be the negotiated one, the same as the stored mask.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "f8000000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a configure request with a wide mask should be accepted");
+
+        assert_eq!(client.version_rolling_mask.as_deref(), Some("18000000"));
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], true);
+                assert_eq!(result["version-rolling.mask"], "18000000");
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reconfigure_without_version_rolling_turns_it_off() {
+        // The state must follow the latest reply; params without the extension are ignored.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let first = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+        let second = json!([
+            ["minimum-difficulty"],
+            {
+                "minimum-difficulty.value": 2048,
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+
+        client
+            .handle_configure(&first, 1, None)
+            .await
+            .expect("the first configure request should be accepted");
+        let response = client
+            .handle_configure(&second, 2, None)
+            .await
+            .expect("the second configure request should be accepted");
+
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], false);
+                assert_eq!(result.get("version-rolling.mask"), None);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+        assert_eq!(client.version_rolling_mask, None);
+        assert_eq!(client.version_rolling_min_bit, None);
+    }
+
+    #[tokio::test]
+    async fn test_configure_minimum_difficulty_only_leaves_rolling_off() {
+        // A request without version-rolling must not enable it.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["minimum-difficulty"],
+            { "minimum-difficulty.value": 2048 }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a minimum-difficulty configure request should be accepted");
+
+        assert_eq!(client.version_rolling_mask, None);
+        assert_eq!(client.version_rolling_min_bit, None);
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], false);
+                assert_eq!(result.get("version-rolling.mask"), None);
+                assert_eq!(result.get("version-rolling.min-bit-count"), None);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
     }
 }
 
