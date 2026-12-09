@@ -2496,7 +2496,7 @@ fn test_get_beads_after_returns_parents_before_children() {
         }
 
         let returned: Vec<BlockHash> = test_braid
-            .get_beads_after(vec![hashes[1]])
+            .get_beads_after(vec![hashes[1]], usize::MAX)
             .expect("beads after A should exist")
             .iter()
             .map(|b| compute_block_hash(&b.block_header, PoolNetwork::Cpunet))

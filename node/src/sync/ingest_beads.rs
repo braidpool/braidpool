@@ -44,6 +44,13 @@ impl IngestOutcome {
 pub fn ingest_beads(braid: &mut Braid, beads: &[Bead]) -> Result<IngestOutcome, BraidError> {
     let mut outcome = IngestOutcome::default();
     for bead in beads {
+        if braid
+            .bead_index_mapping
+            .contains_key(&braid.compute_bead_hash(bead))
+        {
+            debug!("Received a bead already present in DAG.");
+            continue;
+        }
         match braid.extend(bead) {
             AddBeadStatus::BeadAdded { promoted_orphans } => {
                 outcome.added += 1;

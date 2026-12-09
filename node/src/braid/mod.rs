@@ -120,11 +120,7 @@ impl Braid {
         }
         // Already seen this bead
         let bead_hash = self.compute_bead_hash(bead);
-        if self
-            .beads
-            .iter()
-            .any(|b| self.compute_bead_hash(b) == bead_hash)
-        {
+        if self.bead_index_mapping.contains_key(&bead_hash) {
             return AddBeadStatus::DagAlreadyContainsBead;
         }
 
@@ -303,9 +299,6 @@ impl Braid {
             }
         }
     }
-    ///
-    /// Beads are returned with parents before children. The IBD code in `main.rs`
-    /// stops reading the reply at the last tip, so it relies on this order.
     pub fn get_beads_after(&self, old_tips: Vec<BeadHash>, limit: usize) -> Option<Vec<Bead>> {
         let old_tips: HashSet<BeadHash> = old_tips.into_iter().collect();
         tracing::warn!(
@@ -351,11 +344,11 @@ impl Braid {
         );
         'cohort_walk: while smallest_cohort_index < self.cohorts.len() {
             let cohort = &self.cohorts[smallest_cohort_index];
-            // A cohort is a HashSet, so its iteration order is random. `extend` only
-            // adds a bead after all its parents, so sorting by index puts parents first.
-            let mut bead_indices: Vec<usize> = cohort.0.iter().copied().collect();
-            bead_indices.sort_unstable();
-            for bead_index in bead_indices {
+            // HashSet iteration order is non-deterministic; sort by bead-index so
+            // the wire response is reproducible across runs and peers.
+            let mut sorted_indices: Vec<usize> = cohort.0.iter().copied().collect();
+            sorted_indices.sort();
+            for bead_index in sorted_indices {
                 let curr_bead = self.beads[bead_index].clone();
                 //Not including the beads that are already present in old_tips
                 if !old_tips.contains(&self.compute_bead_hash(&curr_bead)) {

@@ -15,6 +15,13 @@ pub struct SyncPeerState {
     pub queue: Vec<BeadHash>,
     /// Number of hashes from `queue` already requested via `GetBeads`.
     pub offset: usize,
+    /// The exact hashes of the outstanding `GetBeads` request.
+    pub inflight_batch: Vec<BeadHash>,
+    /// Beads newly added to the braid from the current page. A full page that
+    /// adds nothing would re-request the identical page forever.
+    pub page_added: usize,
+    /// The current page hit `IBD_HASH_PAGE_MAX`, so the peer has more after it.
+    pub page_full: bool,
 }
 
 impl SyncPeerState {
@@ -25,6 +32,9 @@ impl SyncPeerState {
             peer_tips: Vec::new(),
             queue: Vec::new(),
             offset: 0,
+            inflight_batch: Vec::new(),
+            page_added: 0,
+            page_full: false,
         }
     }
 }

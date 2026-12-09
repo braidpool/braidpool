@@ -24,7 +24,7 @@ use node::utils::resolve_datadir;
 use node::utils::BeadHash;
 use node::SwarmHandler;
 use node::{
-    bead::{Bead, BeadHashes, BeadRequest, BeadResponse, BeadSyncError},
+    bead::{Bead, BeadHashes, BeadRequest, BeadResponse},
     behaviour::{self, BEAD_ANNOUNCE_PROTOCOL, BRAIDPOOL_TOPIC},
     braid, cli, config,
     db::db_handlers::DBHandler,
@@ -38,6 +38,7 @@ use node::{
     },
     SwarmCommand, TemplateId,
 };
+use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1054,7 +1055,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tokio::spawn(async move {
             let braid = std::sync::Arc::clone(&braid);
             let peer_manager_arc = peer_manager_arc_for_swarm;
-            let mut sync_engine = SyncEngine::new(RetryPolicy::default());
+            let mut sync_engine = SyncEngine::new(RetryPolicy::default(), network);
             let mut ibd_inflight: Option<(PeerId, libp2p::request_response::OutboundRequestId)> =
                 None;
             let mut ibd_initiated = false;
@@ -1269,6 +1270,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               // Trigger IBD once the connected-peer threshold is reached
                               {
                                   let connected = peer_manager_arc.read().await.num_connected_peers();
+                                // Triggering IBD wrt to threshold exceeded .
                                   if !ibd_initiated && connected >= MIN_PEERS_FOR_IBD {
                                       ibd_initiated = true;
                                       info!(connected, threshold = MIN_PEERS_FOR_IBD, "Peer threshold reached, initiating IBD");
@@ -1380,46 +1382,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                           ibd_inflight = None;
                                           match response {
                                               BeadResponse::Tips(tips) => {
-                                                  let already_synced = {
+                                                  let (already_synced, braid_empty) = {
                                                       let braid_lock = braid.read().await;
-                                                      !tips.0.is_empty()
-                                                          && tips.0.iter().all(|t| braid_lock.bead_index_mapping.contains_key(t))
+                                                      let synced = !tips.0.is_empty()
+                                                          && tips.0.iter().all(|t| braid_lock.bead_index_mapping.contains_key(t));
+                                                      (synced, braid_lock.beads.is_empty())
                                                   };
-                                                  sync_event = Some(SyncEvent::TipsReceived { peer, peer_tips: tips.0, already_synced });
+                                                  sync_event = Some(SyncEvent::TipsReceived { peer, peer_tips: tips.0, already_synced, braid_empty });
                                               }
                                               BeadResponse::GetBeadsAfter(bead_hashes) => {
-                                                  sync_event = Some(SyncEvent::HashPageReceived { peer, hashes: bead_hashes.0 });
+                                                  let known = {
+                                                      let braid_lock = braid.read().await;
+                                                      bead_hashes.0.iter().filter(|h| braid_lock.bead_index_mapping.contains_key(*h)).copied().collect()
+                                                  };
+                                                  sync_event = Some(SyncEvent::HashPageReceived { peer, hashes: bead_hashes.0, known });
                                               }
                                               BeadResponse::Beads(beads) | BeadResponse::GetAllBeads(beads) => {
                                                   sync_event = Some(SyncEvent::BeadsReceived { peer, beads: beads.0 });
                                               }
-                                              BeadResponse::Genesis(genesis) => {
-                                                  // Genesis recovery is adapter-local (see sync module docs).
-                                                  let status = { braid.read().await.check_genesis_beads(&genesis.0) };
-                                                  match status {
-                                                      braid::GenesisCheckStatus::GenesisBeadsValid => {
-                                                          info!("Genesis beads valid");
-                                                      }
-                                                      braid::GenesisCheckStatus::MissingGenesisBead => {
-                                                          warn!(peer = %peer, "Missing genesis bead; requesting it");
-                                                          let req_id = swarm.behaviour_mut().request_beads(peer, &genesis.0);
-                                                          ibd_inflight = Some((peer, req_id));
-                                                      }
-                                                      braid::GenesisCheckStatus::GenesisBeadsCountMismatch => {
-                                                          warn!(received = %genesis.0.len(), peer = %peer, "Genesis bead count mismatch");
-                                                      }
-                                                  }
+                                              BeadResponse::Genesis(_) | BeadResponse::Error(_) => {
+                                                  warn!(peer = %peer, "Unexpected response to IBD request");
+                                                  sync_event = Some(SyncEvent::UnexpectedResponse { peer });
                                               }
-                                              BeadResponse::Error(error) => match error {
-                                                  BeadSyncError::GenesisMismatch => {
-                                                      warn!(peer = %peer, "Genesis mismatch; requesting genesis");
-                                                      let req_id = swarm.behaviour_mut().request_genesis(peer);
-                                                      ibd_inflight = Some((peer, req_id));
-                                                  }
-                                                  BeadSyncError::BeadHashNotFound => {
-                                                      warn!(peer = %peer, "Peer reported a requested bead hash not found");
-                                                  }
-                                              },
                                           }
                                       }
                                   }
@@ -1475,8 +1459,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                   }
                 }
 
-                // A swarm/command arm queued an event above.
-                if let Some(event) = sync_event.take() {
+                let mut pending: VecDeque<SyncEvent> = sync_event.take().into_iter().collect();
+                while let Some(event) = pending.pop_front() {
                     let event_peer = event.peer();
                     for action in sync_engine.on_event(event) {
                         match action {
@@ -1505,19 +1489,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 );
                                 ibd_inflight = Some((peer, req_id));
                             }
-                            SyncAction::ApplyBeads { beads } => {
-                                let outcome = {
+                            SyncAction::ApplyBeads { beads, peer_tips } => {
+                                let Some(peer) = event_peer else {
+                                    error!("ApplyBeads emitted without a peer-bound event");
+                                    continue;
+                                };
+                                let (outcome, tips_present) = {
                                     let mut braid_data = braid.write().await;
-                                    ingest_beads(&mut braid_data, &beads)
+                                    let outcome = ingest_beads(&mut braid_data, &beads);
+                                    let tips_present = peer_tips
+                                        .iter()
+                                        .all(|t| braid_data.bead_index_mapping.contains_key(t));
+                                    (outcome, tips_present)
                                 };
                                 let outcome = match outcome {
                                     Ok(outcome) => outcome,
                                     Err(error) => {
                                         error!(error = ?error, "Failed to resolve IBD beads for persistence");
+                                        pending.push_back(SyncEvent::RequestFailed { peer });
                                         continue;
                                     }
                                 };
                                 let (added, invalid) = (outcome.added, outcome.invalid);
+                                // Promoted orphans also move our tips forward.
+                                let progress = added + outcome.promoted_orphans.len();
                                 if let Some(cmd) = outcome.into_db_command() {
                                     match db_tx.send(cmd).await {
                                         Ok(_) => info!(
@@ -1529,17 +1524,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         }
                                     }
                                 }
-                                if let Some(peer) = event_peer {
-                                    if added > 0 || invalid > 0 {
-                                        let mut peer_manager = peer_manager_arc.write().await;
-                                        for _ in 0..invalid {
-                                            peer_manager.penalize_for_invalid_bead(&peer);
-                                        }
-                                        if added > 0 {
-                                            peer_manager.update_score(&peer, added as f64);
-                                        }
+                                if added > 0 || invalid > 0 {
+                                    let mut peer_manager = peer_manager_arc.write().await;
+                                    for _ in 0..invalid {
+                                        peer_manager.penalize_for_invalid_bead(&peer);
+                                    }
+                                    if added > 0 {
+                                        peer_manager.update_score(&peer, added as f64);
                                     }
                                 }
+                                pending.push_back(SyncEvent::BatchApplied {
+                                    peer,
+                                    added: progress,
+                                    invalid,
+                                    tips_present,
+                                });
                             }
                             SyncAction::DisconnectPeer { peer } => {
                                 ibd_inflight = None;
