@@ -1,5 +1,5 @@
+use crate::utils::timestamp::MicrosecondTimestamp;
 use crate::utils::BeadHash;
-use bitcoin::absolute::Time;
 use bitcoin::consensus::encode::Decodable;
 use bitcoin::consensus::encode::Encodable;
 use bitcoin::consensus::encode::Error;
@@ -25,14 +25,14 @@ pub const MAX_PAYOUT_ADDRESS_LEN: usize = 90;
 pub const MAX_MINER_IP_LEN: usize = 53;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct TimeVec(pub Vec<Time>);
+pub struct TimeVec(pub Vec<MicrosecondTimestamp>);
 
 impl Encodable for TimeVec {
     fn consensus_encode<W: Write + ?Sized>(&self, w: &mut W) -> Result<usize, io::Error> {
         let mut len = 0;
         len += (self.0.len() as u64).consensus_encode(w)?;
         for time in &self.0 {
-            len += time.to_consensus_u32().consensus_encode(w)?;
+            len += time.as_micros().consensus_encode(w)?;
         }
         Ok(len)
     }
@@ -43,14 +43,8 @@ impl Decodable for TimeVec {
         let len = u64::consensus_decode(r)?;
         let mut vec = Vec::with_capacity(len as usize);
         for _ in 0..len {
-            let time_u32 = u32::consensus_decode(r)?;
-            let time = Time::from_consensus(time_u32).map_err(|_| {
-                Error::from(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid parent bead timestamp in TimeVec",
-                ))
-            })?;
-            vec.push(time);
+            let micros = u64::consensus_decode(r)?;
+            vec.push(MicrosecondTimestamp::from_micros(micros));
         }
         Ok(TimeVec(vec))
     }
@@ -86,7 +80,7 @@ pub struct CommittedMetadata {
     pub parents: Vec<BeadHash>,
     pub parent_bead_timestamps: TimeVec,
     pub payout_address: String,
-    pub start_timestamp: Time,
+    pub start_timestamp: MicrosecondTimestamp,
     pub comm_pub_key: PublicKey,
     //minimum possible target > which will be the weak target
     pub min_target: CompactTarget,
@@ -102,7 +96,7 @@ impl Default for CommittedMetadata {
             parents: Vec::new(),
             parent_bead_timestamps: TimeVec(Vec::new()),
             payout_address: "bc1".to_string(),
-            start_timestamp: Time::MIN,
+            start_timestamp: MicrosecondTimestamp::default(),
             comm_pub_key: PublicKey::from_str(
                 "020202020202020202020202020202020202020202020202020202020202020202",
             )
@@ -116,14 +110,13 @@ impl Default for CommittedMetadata {
 impl Encodable for CommittedMetadata {
     fn consensus_encode<W: Write + ?Sized>(&self, w: &mut W) -> Result<usize, io::Error> {
         let mut len = 0;
+        let mut parent_hashes: Vec<BeadHash> = self.parents.iter().cloned().collect();
+        parent_hashes.sort(); // for deterministic ordering
         len += self.transaction_ids.consensus_encode(w)?;
         len += self.parents.consensus_encode(w)?;
         len += self.parent_bead_timestamps.consensus_encode(w)?;
         len += self.payout_address.consensus_encode(w)?;
-        len += self
-            .start_timestamp
-            .to_consensus_u32()
-            .consensus_encode(w)?;
+        len += self.start_timestamp.consensus_encode(w)?;
         let pubkey_bytes = self.comm_pub_key.to_bytes();
         len += pubkey_bytes.consensus_encode(w)?;
         len += self.min_target.consensus_encode(w)?;
@@ -167,12 +160,7 @@ impl Decodable for CommittedMetadata {
             MAX_PAYOUT_ADDRESS_LEN,
             "payout_address is longer than any address format",
         )?;
-        let start_timestamp = Time::from_consensus(u32::consensus_decode(r)?).map_err(|_| {
-            Error::from(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid start_timestamp in CommittedMetadata",
-            ))
-        })?;
+        let start_timestamp = MicrosecondTimestamp::consensus_decode(r)?;
         let comm_pub_key =
             PublicKey::from_slice(&Vec::<u8>::consensus_decode(r)?).map_err(|_| {
                 Error::from(io::Error::new(
