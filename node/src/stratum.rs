@@ -19,17 +19,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::UNIX_EPOCH;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    net::{
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-        TcpListener,
-    },
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpListener,
     sync::{mpsc, RwLock},
 };
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
 #[allow(unused_imports)]
 use tracing::{debug, error, info, trace, warn};
+
+pub mod tls_executor;
+
+/// Read half of a downstream miner connection, plain TCP or TLS.
+pub type DownstreamReader = Box<dyn AsyncRead + Send + Unpin>;
+/// Write half of a downstream miner connection, plain TCP or TLS.
+pub type DownstreamWriter = Box<dyn AsyncWrite + Send + Unpin>;
+/// An accepted downstream connection ready for registration.
+pub type DownstreamConnection = (DownstreamReader, DownstreamWriter, SocketAddr);
 
 pub const DISCONNECT_SIGNAL: &str = "!!!_INTERNAL_DISCONNECT_SIGNAL_!!!";
 const PREFIX_EXHAUSTION_WARNING_THRESHOLD: u16 = 60000;
@@ -2037,6 +2043,8 @@ pub struct Server {
     network: PoolNetwork,
     /// Set to true once the 80% capacity warning has fired; re-arms when count drops below threshold.
     capacity_warned: bool,
+    /// Handshaken TLS connections from [`tls::spawn_tls_listener`].
+    tls_incoming: Option<mpsc::Receiver<DownstreamConnection>>,
 }
 ///Types for the `mining.notify` jobs to be sent to the fellow connected downstream nodes
 /// `SendToAll` broadcasts the most recently received `job` to the downstream nodes .
@@ -3491,7 +3499,16 @@ impl Server {
             block_submission_tx,
             network,
             capacity_warned: false,
+            tls_incoming: None,
         }
+    }
+
+    /// Accept connections from a TLS listener alongside the plain TCP one.
+    ///
+    /// TLS connections go through the same registration path as plain ones,
+    /// so the IBD gate and `max_downstream_connections` apply to both.
+    pub fn set_tls_incoming(&mut self, tls_incoming: mpsc::Receiver<DownstreamConnection>) {
+        self.tls_incoming = Some(tls_incoming);
     }
     /// Starts and runs the Stratum server, handling incoming miner connections.
     ///
@@ -3531,9 +3548,10 @@ impl Server {
                 info!(endpoint = %endpoint, "Stratum server is listening");
             }
         }
+        let mut tls_incoming = self.tls_incoming.take();
         loop {
             tokio::select! {
-                    event = listener.accept()=>{
+                    event = next_downstream(&listener, &mut tls_incoming)=>{
                         //Currently we do not accept connections from downstream during IBD wrt to sync nodes
                         if ibd_or_not.load(std::sync::atomic::Ordering::SeqCst) == true{
                         warn!("Braid node not synced and is under IBD,skipping the connection from downstream.");
@@ -3582,8 +3600,7 @@ impl Server {
                             (id, format!("{:x}", id))
                         };
                  match event{
-                     Ok((stream,peer_addr))=>{
-                         let (reader, writer) = stream.into_split();
+                     Ok((reader, writer, peer_addr))=>{
 
                             // This will determine extranonce before creating client
                             let (assigned_extranonce1, assigned_extranonce2_size, extranonce2_prefix, is_proxy) = {
@@ -3808,8 +3825,8 @@ impl Server {
     pub async fn handle_connection(
         downstream_client: Arc<Mutex<DownstreamClient>>,
         peer_addr: SocketAddr,
-        stream_reader: OwnedReadHalf,
-        mut stream_writer: OwnedWriteHalf,
+        stream_reader: DownstreamReader,
+        mut stream_writer: DownstreamWriter,
         downstream_receiver: &mut mpsc::Receiver<String>,
         global_job_store: Arc<Mutex<GlobalJobStore>>,
         downstream_message_sender: mpsc::Sender<String>,
@@ -3966,6 +3983,26 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+/// Wait for the next downstream connection from the plain listener .
+async fn next_downstream(
+    listener: &TcpListener,
+    tls_incoming: &mut Option<mpsc::Receiver<DownstreamConnection>>,
+) -> std::io::Result<DownstreamConnection> {
+    let next_tls = async {
+        match tls_incoming {
+            Some(rx) => rx.recv().await,
+            None => None,
+        }
+    };
+    tokio::select! {
+        accepted = listener.accept() => accepted.map(|(stream, peer_addr)| {
+            let (reader, writer) = stream.into_split();
+            (Box::new(reader) as DownstreamReader, Box::new(writer) as DownstreamWriter, peer_addr)
+        }),
+        Some(connection) = next_tls => Ok(connection),
     }
 }
 #[allow(dead_code, unused)]
@@ -4295,6 +4332,112 @@ mod test {
 
         let parsed: serde_json::Value = serde_json::from_str(response_line.trim()).unwrap();
         println!("Parsed response: {:?}", parsed);
+    }
+    // Testing the stratum handshake via tls .
+    #[tokio::test]
+    async fn tls_miner_subscribes_through_the_shared_accept_path() {
+        use tokio_rustls::rustls::{
+            crypto::aws_lc_rs, pki_types::ServerName, ClientConfig, RootCertStore,
+        };
+
+        let connection_mapping = Arc::new(RwLock::new(ConnectionMapping::new()));
+        let test_braid = Arc::new(RwLock::new(braid::Braid::new(
+            Vec::from([]),
+            PoolNetwork::Cpunet,
+        )));
+        let job_store = Arc::new(Mutex::new(GlobalJobStore::new(
+            crate::GLOBAL_JOB_STORE_CAPACITY,
+        )));
+        let (_test_db_handler, test_db_tx) =
+            DBHandler::new_in_memory(PoolNetwork::Cpunet).await.unwrap();
+        let (swarm_handler, _swarm_command_receiver) =
+            SwarmHandler::new(Arc::clone(&test_braid), test_db_tx, DashboardEvents::new());
+        let config = StratumServerConfig {
+            hostname: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (cert_path, key_path) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+        std::fs::write(&key_path, certified.key_pair.serialize_pem()).unwrap();
+        let acceptor = tls_executor::tls_acceptor_from_files(
+            cert_path,
+            key_path,
+            tls_executor::CERTIFICATE_RELOAD_INTERVAL,
+        )
+        .unwrap();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+
+        let mut server = Server::new(
+            config,
+            connection_mapping.clone(),
+            None,
+            PoolNetwork::Cpunet,
+        );
+        server.set_tls_incoming(tls_executor::spawn_tls_listener(
+            tls_listener,
+            acceptor,
+            tls_executor::TLS_HANDSHAKE_TIMEOUT,
+        ));
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _server_task = tokio::spawn(async move {
+            let _ = server
+                .run_stratum_service(
+                    plain_listener,
+                    job_store,
+                    mpsc::channel::<NotifyCmd>(32).0,
+                    Arc::new(Mutex::new(swarm_handler)),
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        let client_config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(client_config))
+            .connect(
+                ServerName::try_from("localhost").unwrap(),
+                TcpStream::connect(tls_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
+            .await
+            .unwrap();
+
+        let mut response_line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(stream).read_line(&mut response_line),
+        )
+        .await
+        .expect("no subscribe response over TLS")
+        .unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(response_line.trim()).unwrap();
+        assert_eq!(parsed["id"], 1);
+        assert!(parsed["result"].is_array(), "unexpected response: {parsed}");
+        assert_eq!(
+            connection_mapping
+                .read()
+                .await
+                .downstream_channel_mapping
+                .len(),
+            1
+        );
     }
     #[tokio::test]
     async fn test_mining_authorize_response() {

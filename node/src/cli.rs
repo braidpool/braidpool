@@ -66,6 +66,18 @@ pub struct Cli {
     #[arg(long, default_value_t = 3333)]
     pub stratum_port: u16,
 
+    /// TCP port for an optional TLS Stratum listener (`stratum+ssl://`).
+    #[arg(long, requires_all = ["stratum_tls_cert", "stratum_tls_key"])]
+    pub stratum_tls_port: Option<u16>,
+
+    /// PEM certificate chain for the TLS Stratum listener.
+    #[arg(long, requires_all = ["stratum_tls_port", "stratum_tls_key"])]
+    pub stratum_tls_cert: Option<PathBuf>,
+
+    /// PEM private key for the TLS Stratum listener .
+    #[arg(long, requires_all = ["stratum_tls_port", "stratum_tls_cert"])]
+    pub stratum_tls_key: Option<PathBuf>,
+
     /// Bind address for the local node RPC server
     #[arg(long, default_value = "127.0.0.1:6682")]
     pub rpc_bind: SocketAddr,
@@ -134,7 +146,6 @@ mod tests {
         assert_eq!(cli.rpc_bind.ip().to_string(), "127.0.0.1");
         assert_eq!(cli.rpc_bind.port(), 1234);
     }
-
     #[test]
     fn rpc_bind_rejects_address_without_port() {
         let result = Cli::try_parse_from(["braid", "--rpc-bind", "127.0.0.1"]);
