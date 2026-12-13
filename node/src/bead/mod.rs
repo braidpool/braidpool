@@ -1,4 +1,4 @@
-use crate::committed_metadata::CommittedMetadata;
+use crate::committed_metadata::{CommittedMetadata, TxIdVec};
 use crate::uncommitted_metadata::UnCommittedMetadata;
 use crate::utils::BeadHash;
 use async_trait::async_trait;
@@ -29,6 +29,50 @@ impl_vec_wrapper!(Beads, Bead);
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BeadHashes(pub Vec<BeadHash>);
 impl_vec_wrapper!(BeadHashes, BeadHash);
+
+/// Most transactions one `GetTxs` is answered with.
+pub const MAX_TXS_PER_REPLY: usize = 256;
+
+/// Transaction bodies, each with the fee the serving node's Bitcoin Core
+/// reported for it, answering `GetTxs`. The receiver checks each body
+/// against its txid; the fee is the server's claim.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TxsWithFees(pub Vec<(bitcoin::Transaction, u64)>);
+
+impl Encodable for TxsWithFees {
+    fn consensus_encode<W: bitcoin::io::Write + ?Sized>(
+        &self,
+        w: &mut W,
+    ) -> Result<usize, bitcoin::io::Error> {
+        let mut len = bitcoin::VarInt(self.0.len() as u64).consensus_encode(w)?;
+        for (tx, fee_sats) in &self.0 {
+            len += tx.consensus_encode(w)?;
+            len += fee_sats.consensus_encode(w)?;
+        }
+        Ok(len)
+    }
+}
+
+impl Decodable for TxsWithFees {
+    fn consensus_decode<R: bitcoin::io::Read + ?Sized>(
+        r: &mut R,
+    ) -> Result<Self, bitcoin::consensus::encode::Error> {
+        let count = bitcoin::VarInt::consensus_decode(r)?.0;
+        if count > MAX_TXS_PER_REPLY as u64 {
+            return Err(bitcoin::consensus::encode::Error::ParseFailed(
+                "too many transactions in a Txs reply",
+            ));
+        }
+        let mut txs = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            txs.push((
+                bitcoin::Transaction::consensus_decode(r)?,
+                u64::consensus_decode(r)?,
+            ));
+        }
+        Ok(TxsWithFees(txs))
+    }
+}
 
 /// A bead in the Braidpool DAG structure.
 ///
@@ -77,12 +121,14 @@ braidpool_protocol! {
     /// - `GetGenesis`: Request the genesis bead(s)
     /// - `GetAllBeads`: Request all beads (for IBD)
     /// - `GetBeadsAfter(BeadHashes)`: Request all beads after specified hashes (for sync)
+    /// - `GetTxs(TxIdVec)`: Request committed transaction bodies, with fees, by txid
     pub enum BeadRequest {
         GetBeads(BeadHashes)        = 0,
         GetTips                     = 1,
         GetGenesis                  = 2,
         GetAllBeads                 = 3,
         GetBeadsAfter(BeadHashes)   = 4,
+        GetTxs(TxIdVec)             = 5,
     }
 }
 
@@ -99,6 +145,7 @@ braidpool_protocol! {
     /// - `GetAllBeads(Beads)`: Response containing all beads (for IBD)
     /// - `GetBeadsAfter(BeadHashes)`: Response containing beads after specified hashes
     /// - `Error(BeadSyncError)`: Error response indicating why request failed
+    /// - `Txs(TxsWithFees)`: Transaction bodies with fees answering `GetTxs`
     pub enum BeadResponse {
         Beads(Beads)                = 0,
         Tips(BeadHashes)            = 1,
@@ -106,6 +153,7 @@ braidpool_protocol! {
         GetAllBeads(Beads)          = 3,
         GetBeadsAfter(BeadHashes)   = 4,
         Error(BeadSyncError)        = 5,
+        Txs(TxsWithFees)            = 6,
     }
 }
 

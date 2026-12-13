@@ -15,8 +15,24 @@ pub enum AddBeadStatus {
     InvalidBead,
     // Returning any promoted orphan beads whose parents have
     // been extended currently .
-    BeadAdded { promoted_orphans: Vec<Bead> },
+    BeadAdded {
+        promoted_orphans: Vec<Bead>,
+    },
     ParentsNotYetReceived,
+    /// The admission check holds the bead until its transactions arrive; it
+    /// is neither in the braid nor in the orphan pool.
+    AwaitingTxs,
+}
+
+/// What [`Braid::extend_with`] does with a bead whose parents are all present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// Insert the bead.
+    Add,
+    /// Drop the bead; `extend_with` returns `InvalidBead`.
+    Reject,
+    /// Keep the bead out for now; `extend_with` returns `AwaitingTxs`.
+    Hold,
 }
 #[derive(Debug, Clone)]
 
@@ -85,9 +101,20 @@ impl Braid {
 }
 #[allow(unused)]
 impl Braid {
-    /// Attempts to extend the braid with the given bead.
-    /// Returns true if the bead successfully extended the braid, false otherwise.
+    /// Attempts to extend the braid with the given bead, admitting every bead
+    /// without a check.
     pub fn extend(&mut self, bead: &Bead) -> AddBeadStatus {
+        self.extend_with(bead, &mut |_, _| Admission::Add)
+    }
+
+    /// Attempts to extend the braid with the given bead. `admit` runs on the
+    /// bead and on every orphan it promotes, once its parents are present and
+    /// just before it is inserted, and decides whether it goes in.
+    pub fn extend_with(
+        &mut self,
+        bead: &Bead,
+        admit: &mut dyn FnMut(&Braid, &Bead) -> Admission,
+    ) -> AddBeadStatus {
         // If the braid is empty and bead has no parents, treat as genesis bead
         if self.beads.is_empty() && bead.committed_metadata.parents.is_empty() {
             tracing::debug!(
@@ -126,6 +153,12 @@ impl Braid {
             .any(|b| self.compute_bead_hash(b) == bead_hash)
         {
             return AddBeadStatus::DagAlreadyContainsBead;
+        }
+
+        match admit(self, bead) {
+            Admission::Add => {}
+            Admission::Reject => return AddBeadStatus::InvalidBead,
+            Admission::Hold => return AddBeadStatus::AwaitingTxs,
         }
 
         // Insert bead into beads vector
@@ -201,12 +234,15 @@ impl Braid {
         // Adding this bead may have supplied the missing parent for one or more
         // parked orphans; promote whichever became connectable and surface them
         // to the caller.
-        let promoted_orphans = self.process_orphan_beads();
+        let promoted_orphans = self.process_orphan_beads(admit);
 
         AddBeadStatus::BeadAdded { promoted_orphans }
     }
 
-    fn process_orphan_beads(&mut self) -> Vec<Bead> {
+    fn process_orphan_beads(
+        &mut self,
+        admit: &mut dyn FnMut(&Braid, &Bead) -> Admission,
+    ) -> Vec<Bead> {
         let mut promoted = Vec::new();
         // Process orphans in reverse order to maintain proper indexing
         let mut i = self.orphan_beads.len();
@@ -227,7 +263,7 @@ impl Braid {
                 let orphan_bead = self.orphan_beads.remove(i);
 
                 // Now extend with the orphan bead
-                match self.extend(&orphan_bead) {
+                match self.extend_with(&orphan_bead, admit) {
                     AddBeadStatus::BeadAdded { promoted_orphans } => {
                         // This orphan is now connected: record it, along with any
                         // beads its own addition promoted.
@@ -235,13 +271,14 @@ impl Braid {
                         promoted.extend(promoted_orphans);
                         // Recursively process remaining orphans as this addition
                         // might enable more orphans to be processed.
-                        promoted.extend(self.process_orphan_beads());
+                        promoted.extend(self.process_orphan_beads(admit));
                         return promoted; // Exit current processing as recursion will handle the rest
                     }
                     AddBeadStatus::DagAlreadyContainsBead => {
                         continue;
                     }
-                    AddBeadStatus::InvalidBead => {
+                    // Rejected, or now held by the admission check.
+                    AddBeadStatus::InvalidBead | AddBeadStatus::AwaitingTxs => {
                         continue;
                     }
                     AddBeadStatus::ParentsNotYetReceived => {
