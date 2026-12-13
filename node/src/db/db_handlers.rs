@@ -197,7 +197,8 @@ impl DBHandler {
             all_bead_data.push(json!({
                 "id": bead_id as i64,
                 "hash": hex::encode(block_hash_bytes),
-                "nVersion": bead.block_header.version.to_consensus(),
+                // Stored as the unsigned bit pattern: the schema rejects negative values.
+                "nVersion": bead.block_header.version.to_consensus() as u32,
                 "hashPrevBlock": hex::encode(bead.block_header.prev_blockhash.to_byte_array()),
                 "hashMerkleRoot": hex::encode(bead.block_header.merkle_root.to_byte_array()),
                 "nTime": bead.block_header.time,
@@ -575,7 +576,7 @@ pub async fn fetch_beads_in_batch(
 /// Reconstructs a [`Bead`] from a single `Bead` table row.
 fn build_bead_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Bead, DBErrors> {
     let mut bead = Bead::default();
-    bead.block_header.version = BlockVersion::from_consensus(row.get::<i32, _>("nVersion"));
+    bead.block_header.version = BlockVersion::from_consensus(row.get::<u32, _>("nVersion") as i32);
     bead.block_header.bits = CompactTarget::from_consensus(row.get::<u32, _>("nBits"));
     bead.block_header.time = row.get::<u32, _>("nTime");
     bead.block_header.nonce = row.get::<u32, _>("nNonce");
@@ -670,7 +671,7 @@ pub async fn fetch_bead_by_bead_hash(
         .bind(bead_hash.to_byte_array().to_vec())
         .map(|row: sqlx::sqlite::SqliteRow| {
             let id = row.get::<i32, _>("id");
-            let version = BlockVersion::from_consensus(row.get::<i32, _>("nVersion"));
+            let version = BlockVersion::from_consensus(row.get::<u32, _>("nVersion") as i32);
             let prev_block_hash = match row.get::<Vec<u8>, _>("hashPrevBlock").try_into() {
                 Ok(arr) => BlockHash::from_byte_array(arr),
                 Err(_) => {
@@ -986,5 +987,39 @@ pub mod test {
                 bead_hash
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_bead_version_with_top_bit_set_is_stored() {
+        let (handler, _db_tx) = DBHandler::new_in_memory(PoolNetwork::Cpunet).await.unwrap();
+        let test_pool = handler.db_connection_pool.clone();
+        let current_dir = std::env::current_dir().unwrap();
+        let test_directory = current_dir.parent().unwrap().join(BRAIDTESTDIRECTORY);
+        let file_path = test_directory.join("random2.json");
+        let (braid, _file_braid) = loading_braid_from_file(file_path.to_str().unwrap());
+
+        let mut beads = BeadInsertData::resolve_many(&braid, braid.beads.iter()).unwrap();
+        // 0xE0000000 is negative as the consensus `i32`.
+        let version = BlockVersion::from_consensus(0xE000_0000_u32 as i32);
+        beads[0].bead.block_header.version = version;
+        let header = beads[0].bead.block_header;
+
+        handler.insert_beads_batch(beads, Vec::new()).await.unwrap();
+
+        let bead_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bead")
+            .fetch_one(&test_pool)
+            .await
+            .unwrap();
+        assert_eq!(bead_count as usize, braid.beads.len());
+
+        let bead_hash = compute_block_hash(&header, PoolNetwork::Cpunet);
+        let fetched = fetch_bead_by_bead_hash(&test_pool, bead_hash)
+            .await
+            .unwrap()
+            .expect("bead not found");
+        assert_eq!(fetched.block_header.version, version);
+
+        let loaded = fetch_beads_in_batch(&test_pool, 2).await.unwrap();
+        assert!(loaded.iter().any(|b| b.block_header.version == version));
     }
 }
