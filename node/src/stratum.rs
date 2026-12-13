@@ -3992,6 +3992,8 @@ mod test {
         sync::{mpsc, RwLock},
     };
 
+    const TEST_VALID_NONCE: u32 = 3;
+
     #[tokio::test]
     async fn test_connection_mapping_prefix_allocation() {
         let mut mapping = ConnectionMapping::new();
@@ -4486,10 +4488,7 @@ mod test {
     async fn submit_work_no_version_rolling() {
         use crate::config::PoolNetwork;
         // Tests BIP310 version rolling end-to-end: configure mask, construct job,
-        // grind a valid nonce, submit, assert accepted.
-        // Uses bits=207fffff (minimum difficulty) so the nonce grind terminates
-        // in 1-2 iterations on average. The nonce is computed at test time by
-        // replicating handle_submit coinbase construction exactly.
+        // submit a fixed valid nonce, and assert it is accepted.
         //
         // Serialized block produced by this test
         // (extranonce1=000000009495ac08, extranonce2=0000000003000000,
@@ -4641,52 +4640,34 @@ mod test {
             Some("1fffe000")
         );
 
-        // Grind a valid nonce for 207fffff difficulty by replicating handle_submit's
-        // coinbase construction to get the real merkle root.
-        // extranonce1 must be set first (above) so the coinbase matches exactly.
-        let extranonce1_hex_for_grind = hex::encode(&mock_downstream_handler.extranonce1);
-        let extranonce2_for_grind = "0000000003000000";
-        let coinbase_hex_for_grind = format!(
+        // Rebuild the coinbase to construct the expected block with the matching
+        // merkle root. extranonce1 must be set first (above) so it matches exactly.
+        let extranonce1_hex = hex::encode(&mock_downstream_handler.extranonce1);
+        let extranonce2 = "0000000003000000";
+        let coinbase_hex = format!(
             "{}{}{}{}",
             constructed_test_notification_ref.coinbase1,
-            extranonce1_hex_for_grind,
-            extranonce2_for_grind,
+            extranonce1_hex,
+            extranonce2,
             constructed_test_notification_ref.coinbase2,
         );
-        let coinbase_bytes_for_grind = hex::decode(&coinbase_hex_for_grind).unwrap();
-        let mut grind_cursor = Cursor::new(coinbase_bytes_for_grind);
-        let coinbase_tx_for_grind =
-            bitcoin::Transaction::consensus_decode(&mut grind_cursor).unwrap();
-        let merkle_root_bytes_for_grind =
-            calculate_merkle_root(coinbase_tx_for_grind.compute_txid(), &[]);
-        let merkle_root_for_grind = TxMerkleNode::from_byte_array(merkle_root_bytes_for_grind);
+        let coinbase_bytes = hex::decode(&coinbase_hex).unwrap();
+        let mut cursor = Cursor::new(coinbase_bytes);
+        let coinbase_tx = bitcoin::Transaction::consensus_decode(&mut cursor).unwrap();
+        let merkle_root_bytes = calculate_merkle_root(coinbase_tx.compute_txid(), &[]);
+        let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
         // BIP310: miner mask ffffffff & pool limit 0x1FFFE000 = 0x1FFFE000 stored mask.
         // version_bits=0 => final_version = (0x20000000 & !0x1FFFE000) | 0 = 0x20000000
-        let grind_bits = bitcoin::pow::CompactTarget::from_unprefixed_hex("207fffff").unwrap();
-        let grind_target = bitcoin::Target::from_compact(grind_bits);
-        let grind_ntime = u32::from_str_radix("68df7e33", 16).unwrap();
-        let mut valid_nonce: u32 = 0;
-        for nonce in 0u32..=u32::MAX {
-            let grind_header = BlockHeader {
-                version: BlockVersion::from_consensus(536870912),
-                prev_blockhash: test_template_header.prev_blockhash,
-                merkle_root: merkle_root_for_grind,
-                time: grind_ntime,
-                bits: grind_bits,
-                nonce,
-            };
-            if grind_target.is_met_by(compute_block_hash(&grind_header, PoolNetwork::Cpunet)) {
-                valid_nonce = nonce;
-                break;
-            }
-        }
+        let bits = test_template_header.bits;
+        let ntime = u32::from_str_radix("68df7e33", 16).unwrap();
+        let valid_nonce = TEST_VALID_NONCE;
         let valid_nonce_hex = format!("{:08x}", valid_nonce);
 
         let test_submit_request_params = json!([
             "bitaxe",
             numeric_job_id.to_string(),
-            "0000000003000000",
-            "68df7e33",
+            extranonce2,
+            format!("{:08x}", ntime),
             valid_nonce_hex,
             "00000000"
         ]);
@@ -4713,7 +4694,7 @@ mod test {
             }
         }
 
-        let mut complete_coinbase = coinbase_tx_for_grind.clone();
+        let mut complete_coinbase = coinbase_tx.clone();
         complete_coinbase
             .input
             .get_mut(0)
@@ -4723,9 +4704,9 @@ mod test {
         let complete_block_header = BlockHeader {
             version: BlockVersion::from_consensus(536870912),
             prev_blockhash: test_template_header.prev_blockhash,
-            merkle_root: merkle_root_for_grind,
-            time: grind_ntime,
-            bits: grind_bits,
+            merkle_root,
+            time: ntime,
+            bits,
             nonce: valid_nonce,
         };
         let complete_block = bitcoin::Block {
@@ -5056,41 +5037,10 @@ mod test {
         // Must match the extranonce1 embedded in the coinbase built by job_store_with_entry.
         client.extranonce1 = hex::decode("000000009495ac08").unwrap();
 
-        // Replicate handle_submit's coinbase construction to grind a valid nonce
-        let job_map_locked = map.lock().await;
-        let job = job_map_locked.get_by_job_id(job_id).unwrap();
-        let extranonce1_hex = hex::encode(&client.extranonce1);
+        // This deterministic fixture's known-valid nonce is 3.
         let extranonce2 = "0000000003000000";
-        let coinbase_hex = format!(
-            "{}{}{}{}",
-            job.coinbase1, extranonce1_hex, extranonce2, job.coinbase2
-        );
-        let coinbase_bytes = hex::decode(&coinbase_hex).unwrap();
-        let coinbase_tx =
-            bitcoin::Transaction::consensus_decode(&mut Cursor::new(coinbase_bytes)).unwrap();
-        let merkle_root_bytes = calculate_merkle_root(coinbase_tx.compute_txid(), &[]);
-        let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
-        let bits = bitcoin::pow::CompactTarget::from_unprefixed_hex("207fffff").unwrap();
-        let target = bitcoin::Target::from_compact(bits);
         let ntime = 0x68df7e33u32;
-        let prev = job.blocktemplate.previousblockhash;
-        drop(job_map_locked);
-
-        let mut valid_nonce = 0u32;
-        for n in 0u32..=u32::MAX {
-            let h = BlockHeader {
-                version: bitcoin::block::Version::from_consensus(536870912),
-                prev_blockhash: prev,
-                merkle_root,
-                time: ntime,
-                bits,
-                nonce: n,
-            };
-            if target.is_met_by(PoolNetwork::Cpunet.block_hash(&h)) {
-                valid_nonce = n;
-                break;
-            }
-        }
+        let valid_nonce = TEST_VALID_NONCE;
 
         let params = json!([
             "bitaxe",
