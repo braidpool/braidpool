@@ -185,13 +185,32 @@ pub enum RpcCallError {
     InvalidResponse(String),
 }
 
+/// Maximum number of bytes of a non-JSON server response shown in an error.
+const MAX_BODY_DISPLAY_BYTES: usize = 500;
+
+/// Returns the longest prefix of `s` that is at most `max_bytes` long and
+/// ends on a UTF-8 character boundary, so slicing never panics.
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 impl std::fmt::Display for RpcCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RpcCallError::HttpError(msg) => write!(f, "Connection error: {}", msg),
             RpcCallError::InvalidJson { body, parse_error } => {
-                let truncated_body = if body.len() > 500 {
-                    format!("{}... (truncated)", &body[..500])
+                let truncated_body = if body.len() > MAX_BODY_DISPLAY_BYTES {
+                    format!(
+                        "{}... (truncated)",
+                        truncate_at_char_boundary(body, MAX_BODY_DISPLAY_BYTES)
+                    )
                 } else {
                     body.clone()
                 };
@@ -356,5 +375,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_at_char_boundary_handles_ascii_short_and_multibyte_input() {
+        // ASCII longer than the limit is cut at exactly the limit.
+        let ascii = "a".repeat(600);
+        assert_eq!(truncate_at_char_boundary(&ascii, 500).len(), 500);
+
+        // Input shorter than the limit is returned unchanged.
+        assert_eq!(truncate_at_char_boundary("hello", 500), "hello");
+
+        // 499 ASCII bytes followed by a 3-byte char: byte 500 is mid-char,
+        // so the cut backs off to the previous boundary.
+        let multibyte = format!("{}€tail", "a".repeat(499));
+        assert!(!multibyte.is_char_boundary(500));
+        assert_eq!(truncate_at_char_boundary(&multibyte, 500), "a".repeat(499));
+
+        // Displaying an InvalidJson error with such a body does not panic.
+        let err = RpcCallError::InvalidJson {
+            body: format!("{}€{}", "a".repeat(499), "b".repeat(100)),
+            parse_error: "expected value".to_string(),
+        };
+        assert!(err.to_string().ends_with("... (truncated)"));
     }
 }
