@@ -24,6 +24,27 @@ pub const MAX_PAYOUT_ADDRESS_LEN: usize = 90;
 /// port adds eight more.
 pub const MAX_MINER_IP_LEN: usize = 53;
 
+/// Maximum number of `committed_transactions` a bead may carry.
+///
+/// Matches the spec's 2-5 committed transactions limit and the
+/// `limit_committed_transactions` DB trigger. Fewer than 2 (including 0) is
+/// permitted for genesis beads, regtest, or an empty mempool.
+pub const MAX_COMMITTED_TRANSACTIONS: usize = 5;
+
+/// Validates `committed_transactions` against the max-5 and no-duplicate
+/// constraints enforced by the `CommittedTransactions` DB table.
+pub fn validate_committed_transactions(txids: &[Txid]) -> Result<(), &'static str> {
+    if txids.len() > MAX_COMMITTED_TRANSACTIONS {
+        return Err("committed_transactions exceeds maximum of 5");
+    }
+    for (i, txid) in txids.iter().enumerate() {
+        if txids[..i].contains(txid) {
+            return Err("committed_transactions contains duplicate txid");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TimeVec(pub Vec<Time>);
 
@@ -161,10 +182,30 @@ fn decode_bounded_string<R: Read + ?Sized>(
     })
 }
 
+/// Decodes `committed_transactions`, refusing a length above
+/// `MAX_COMMITTED_TRANSACTIONS` before allocating or reading any txids,
+/// and rejecting duplicate txids.
+fn decode_bounded_committed_transactions<R: Read + ?Sized>(r: &mut R) -> Result<TxIdVec, Error> {
+    let len = u64::consensus_decode(r)?;
+    if len > MAX_COMMITTED_TRANSACTIONS as u64 {
+        return Err(Error::from(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "committed_transactions exceeds maximum of 5",
+        )));
+    }
+    let mut vec = Vec::with_capacity(len as usize);
+    for _ in 0..len {
+        vec.push(Txid::consensus_decode(r)?);
+    }
+    validate_committed_transactions(&vec)
+        .map_err(|msg| Error::from(io::Error::new(io::ErrorKind::InvalidData, msg)))?;
+    Ok(TxIdVec(vec))
+}
+
 impl Decodable for CommittedMetadata {
     fn consensus_decode<R: Read + ?Sized>(r: &mut R) -> Result<Self, Error> {
         let transaction_ids = TxIdVec::consensus_decode(r)?;
-        let committed_transactions = TxIdVec::consensus_decode(r)?;
+        let committed_transactions = decode_bounded_committed_transactions(r)?;
         let parents = Vec::<BeadHash>::consensus_decode(r)?;
         let parent_bead_timestamps = TimeVec::consensus_decode(r)?;
         let payout_address = decode_bounded_string(
