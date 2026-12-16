@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 use crate::bead::Bead;
 use crate::braid::Braid;
-use crate::error::BraidError;
+use crate::error::{BraidError, DBErrors};
 use crate::utils::compute_block_hash;
 pub mod audit_db_handlers;
 pub mod db_handlers;
@@ -55,6 +55,7 @@ pub async fn persist_added_bead<'a>(
             query: InsertTupleTypes::InsertBeadsBatch {
                 beads: vec![bead_data],
                 removed_orphans,
+                ack: None,
             },
         })
         .await
@@ -67,15 +68,18 @@ pub async fn persist_added_bead<'a>(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+/// Reports the final result of a DB write back to its sender.
+pub type DbAck = tokio::sync::oneshot::Sender<Result<(), DBErrors>>;
 
+#[derive(Debug)]
 pub enum InsertTupleTypes {
     InsertBeadsBatch {
         beads: Vec<BeadInsertData>,
         removed_orphans: Vec<BeadInsertData>,
+        ack: Option<DbAck>,
     },
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum BraidpoolDBTypes {
     InsertTupleTypes { query: InsertTupleTypes },
 }

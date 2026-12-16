@@ -69,7 +69,14 @@ pub enum SyncEvent {
     /// must be requested relative to the tips *after* this batch is applied, so
     /// that request is expressed as [`SyncAction::RequestHashPage`] and the
     /// adapter reads the (post-apply) tips when it executes it.
-    BeadsReceived { peer: PeerId, beads: Vec<Bead> },
+    ///
+    /// `missing_parents` holds the parents of these beads that are not in our
+    /// braid.
+    BeadsReceived {
+        peer: PeerId,
+        beads: Vec<Bead>,
+        missing_parents: HashSet<BeadHash>,
+    },
     /// The adapter finished executing [`SyncAction::ApplyBeads`].
     BatchApplied {
         peer: PeerId,
@@ -77,6 +84,9 @@ pub enum SyncEvent {
         invalid: usize,
         tips_present: bool,
     },
+    /// The peer answered `GetTips` with `BeadSyncError::Syncing` it is still
+    /// in its own IBD and will not serve a partial braid.
+    PeerSyncing { peer: PeerId },
     /// The peer answered an IBD request with a protocol violation .
     UnexpectedResponse { peer: PeerId },
     /// The active outbound request failed.
@@ -96,6 +106,7 @@ impl SyncEvent {
             | SyncEvent::HashPageReceived { peer, .. }
             | SyncEvent::BeadsReceived { peer, .. }
             | SyncEvent::BatchApplied { peer, .. }
+            | SyncEvent::PeerSyncing { peer }
             | SyncEvent::UnexpectedResponse { peer }
             | SyncEvent::RequestFailed { peer }
             | SyncEvent::Timeout { peer }
@@ -152,6 +163,8 @@ pub struct SyncEngine {
     retries: HashMap<PeerId, u64>,
     /// Peers that advertised empty tips while our braid is non-empty.
     empty_peers: HashSet<PeerId>,
+    /// Peers that answered `GetTips` with syncing not compeleted this round.
+    syncing_peers: HashSet<PeerId>,
     /// Consecutive selection rounds that ended with no eligible peer and drives
     /// the backoff when exclusions are expired.
     no_peer_rounds: u64,
@@ -168,6 +181,7 @@ impl SyncEngine {
             active: None,
             retries: HashMap::new(),
             empty_peers: HashSet::new(),
+            syncing_peers: HashSet::new(),
             no_peer_rounds: 0,
             retry,
             network,
@@ -197,6 +211,7 @@ impl SyncEngine {
             .filter(|(_, &count)| count >= max)
             .map(|(peer, _)| *peer)
             .chain(self.empty_peers.iter().copied())
+            .chain(self.syncing_peers.iter().copied())
             .collect()
     }
 
@@ -216,13 +231,18 @@ impl SyncEngine {
                 hashes,
                 known,
             } => self.on_hash_page(peer, hashes, known),
-            SyncEvent::BeadsReceived { peer, beads } => self.on_beads(peer, beads),
+            SyncEvent::BeadsReceived {
+                peer,
+                beads,
+                missing_parents,
+            } => self.on_beads(peer, beads, missing_parents),
             SyncEvent::BatchApplied {
                 peer,
                 added,
                 invalid,
                 tips_present,
             } => self.on_batch_applied(peer, added, invalid, tips_present),
+            SyncEvent::PeerSyncing { peer } => self.on_peer_syncing(peer),
             SyncEvent::UnexpectedResponse { peer } => {
                 if self.active_peer() != Some(peer) {
                     return Vec::new();
@@ -254,6 +274,22 @@ impl SyncEngine {
         if self.state != SyncState::Idle {
             return Vec::new();
         }
+        // A syncing peer can be used in case of no other peer
+        // is there so retry if it gets completed with its IBD and serve beads.
+        if !self.syncing_peers.is_empty() {
+            info!(
+                syncing = self.syncing_peers.len(),
+                "Sync peers still in IBD, retrying later"
+            );
+            self.syncing_peers.clear();
+            self.empty_peers.clear();
+            self.retries.clear();
+            self.no_peer_rounds += 1;
+            self.active = None;
+            return vec![SyncAction::ScheduleRetry {
+                after: self.retry.delay(self.no_peer_rounds),
+            }];
+        }
         // Every peer we tried this round had nothing for us and none failed:
         // we are at least as far along as all of them, so blocking miners
         // forever would be wrong.
@@ -269,6 +305,20 @@ impl SyncEngine {
         self.active = None;
         vec![SyncAction::ScheduleRetry {
             after: self.retry.delay(self.no_peer_rounds),
+        }]
+    }
+
+    /// The peer is honest but not ready.
+    fn on_peer_syncing(&mut self, peer: PeerId) -> Vec<SyncAction> {
+        if let Some(actions) = self.guard(peer, SyncState::AwaitingTips) {
+            return actions;
+        }
+        info!(peer = %peer, "Peer is still in IBD, trying another peer");
+        self.syncing_peers.insert(peer);
+        self.active = None;
+        self.state = SyncState::Idle;
+        vec![SyncAction::ScheduleRetry {
+            after: self.retry.delay(0),
         }]
     }
 
@@ -360,7 +410,12 @@ impl SyncEngine {
         self.next_batch_or_finish_page(peer, None)
     }
 
-    fn on_beads(&mut self, peer: PeerId, beads: Vec<Bead>) -> Vec<SyncAction> {
+    fn on_beads(
+        &mut self,
+        peer: PeerId,
+        beads: Vec<Bead>,
+        missing_parents: HashSet<BeadHash>,
+    ) -> Vec<SyncAction> {
         if let Some(actions) = self.guard(peer, SyncState::FetchingBeads) {
             return actions;
         }
@@ -368,21 +423,31 @@ impl SyncEngine {
         let Some(active) = self.active.as_ref() else {
             return Vec::new();
         };
-        let mut received: Vec<BeadHash> = beads
+        let received: Vec<BeadHash> = beads
             .iter()
             .map(|bead| compute_block_hash(&bead.block_header, network))
             .collect();
-        received.sort();
-        let mut expected = active.inflight_batch.clone();
-        expected.sort();
-        if received != expected {
+        if received != active.inflight_batch {
             warn!(
                 peer = %peer,
                 received = received.len(),
-                expected = expected.len(),
-                "GetBeads response does not match the requested batch; dropping connection"
+                expected = active.inflight_batch.len(),
+                "GetBeads response does not match the requested batch or its order, dropping connection"
             );
             return self.drop_peer(peer);
+        }
+        let mut seen: HashSet<&BeadHash> = HashSet::with_capacity(received.len());
+        for (bead, hash) in beads.iter().zip(&received) {
+            let orphan = bead
+                .committed_metadata
+                .parents
+                .iter()
+                .any(|parent| missing_parents.contains(parent) && !seen.contains(parent));
+            if orphan {
+                warn!(peer = %peer, bead = %hash, "IBD bead arrived before its parents, dropping connection");
+                return self.drop_peer(peer);
+            }
+            seen.insert(hash);
         }
         let peer_tips = active.peer_tips.clone();
         self.state = SyncState::ApplyingBatch;
@@ -508,6 +573,7 @@ impl SyncEngine {
         self.active = None;
         self.retries.clear();
         self.empty_peers.clear();
+        self.syncing_peers.clear();
         self.no_peer_rounds = 0;
         self.state = SyncState::Complete;
         vec![SyncAction::MarkComplete]

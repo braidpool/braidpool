@@ -17,14 +17,14 @@ use node::audit;
 use node::db::db_handlers::fetch_beads_in_batch;
 use node::db::db_handlers::FETCH_BEAD_BATCH_SIZE;
 use node::sync::ingest_beads::ingest_beads;
-use node::sync::{RetryPolicy, SyncAction, SyncEngine, SyncEvent, IBD_HASH_PAGE_MAX};
+use node::sync::{RetryPolicy, SyncAction, SyncEngine, SyncEvent, SyncState, IBD_HASH_PAGE_MAX};
 use node::upstream_pool;
 use node::utils::compute_block_hash;
 use node::utils::resolve_datadir;
 use node::utils::BeadHash;
 use node::SwarmHandler;
 use node::{
-    bead::{Bead, BeadHashes, BeadRequest, BeadResponse},
+    bead::{Bead, BeadHashes, BeadRequest, BeadResponse, BeadSyncError},
     behaviour::{self, BEAD_ANNOUNCE_PROTOCOL, BRAIDPOOL_TOPIC},
     braid, cli, config,
     db::db_handlers::DBHandler,
@@ -1051,6 +1051,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
     }
     let peer_manager_arc_for_swarm = peer_manager_arc.clone();
+    // Cancelled by the swarm task on an unrecoverable IBD error to trigger shutdown.
+    let fatal_shutdown_token = main_task_token.clone();
     let swarm_handle = if !args.audit {
         tokio::spawn(async move {
             let braid = std::sync::Arc::clone(&braid);
@@ -1059,7 +1061,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let mut ibd_inflight: Option<(PeerId, libp2p::request_response::OutboundRequestId)> =
                 None;
             let mut ibd_initiated = false;
-            loop {
+            'swarm: loop {
                 let mut sync_event: Option<SyncEvent> = None;
                 tokio::select! {
                   swarm_event = swarm.select_next_some()=>{
@@ -1122,7 +1124,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                           }
                                       };
                                       let (added, invalid) = (outcome.added, outcome.invalid);
-                                      if let Some(cmd) = outcome.into_db_command() {
+                                      if let Some(cmd) = outcome.into_db_command(None) {
                                           if let Err(error) = db_tx.send(cmd).await {
                                               error!(err = ?error.0, source = ?message.source, "Failed to persist flooded bead");
                                           }
@@ -1308,6 +1310,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               debug!(peer = %peer, connection = ?connection_id, "Bead sync message received");
                               match message {
                                   request_response::Message::Request { request, channel, .. } => {
+                                    // Refusing to offer beads if not synced .
+                                      let in_ibd = sync_engine.state() != &SyncState::Complete;
+                                      if in_ibd && !braid.read().await.beads.is_empty() {
+                                          debug!(peer = %peer, "Refusing bead sync request while in IBD");
+                                          if swarm.behaviour_mut().respond_with_error(channel, BeadSyncError::Syncing).is_err() {
+                                              warn!(peer = %peer, "Bead sync response channel closed, disconnecting the peer");
+                                              let _ = swarm.disconnect_peer_id(peer);
+                                          }
+                                          continue;
+                                      }
                                       match request {
                                           BeadRequest::GetBeads(hashes) => {
                                               let beads = {
@@ -1398,7 +1410,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                   sync_event = Some(SyncEvent::HashPageReceived { peer, hashes: bead_hashes.0, known });
                                               }
                                               BeadResponse::Beads(beads) | BeadResponse::GetAllBeads(beads) => {
-                                                  sync_event = Some(SyncEvent::BeadsReceived { peer, beads: beads.0 });
+                                                  let missing_parents = {
+                                                      let braid_lock = braid.read().await;
+                                                      beads.0.iter()
+                                                          .flat_map(|bead| bead.committed_metadata.parents.iter())
+                                                          .filter(|parent| !braid_lock.bead_index_mapping.contains_key(*parent))
+                                                          .copied()
+                                                          .collect()
+                                                  };
+                                                  sync_event = Some(SyncEvent::BeadsReceived { peer, beads: beads.0, missing_parents });
+                                              }
+                                              BeadResponse::Error(BeadSyncError::Syncing) => {
+                                                  sync_event = Some(SyncEvent::PeerSyncing { peer });
                                               }
                                               BeadResponse::Genesis(_) | BeadResponse::Error(_) => {
                                                   warn!(peer = %peer, "Unexpected response to IBD request");
@@ -1431,6 +1454,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                           SwarmCommand::PropagateValidBead {
                               bead_bytes,
                           } => {
+                              if sync_engine.state() != &SyncState::Complete {
+                                  warn!("Not propagating bead while in IBD");
+                                  continue;
+                              }
                               swarm
                                   .behaviour_mut()
                                   .bead_announce
@@ -1513,16 +1540,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let (added, invalid) = (outcome.added, outcome.invalid);
                                 // Promoted orphans also move our tips forward.
                                 let progress = added + outcome.promoted_orphans.len();
-                                if let Some(cmd) = outcome.into_db_command() {
-                                    match db_tx.send(cmd).await {
-                                        Ok(_) => info!(
-                                            bead_count = added,
-                                            "Batch insert queued for IBD beads"
-                                        ),
-                                        Err(error) => {
-                                            error!(err = ?error.0, "Failed to queue IBD beads for persistence")
-                                        }
+                                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                                if let Some(cmd) = outcome.into_db_command(Some(ack_tx)) {
+                                    let persisted = match db_tx.send(cmd).await {
+                                        Ok(()) => match ack_rx.await {
+                                            Ok(result) => result.map_err(|e| format!("{e:?}")),
+                                            Err(_) => Err("DB handler dropped the ack".to_string()),
+                                        },
+                                        Err(_) => Err("DB handler channel closed".to_string()),
+                                    };
+                                    if let Err(error) = persisted {
+                                        error!(
+                                            error = %error,
+                                            peer = %peer,
+                                            "IBD batch could not be persisted, braid and DB diverged, shutting down node ..."
+                                        );
+                                        fatal_shutdown_token.cancel();
+                                        break 'swarm;
                                     }
+                                    info!(bead_count = added, "IBD beads persisted");
                                 }
                                 if added > 0 || invalid > 0 {
                                     let mut peer_manager = peer_manager_arc.write().await;
@@ -1571,7 +1607,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     //graceful shutdown via `Cancellation token`
-    let shutdown_signal = tokio::signal::ctrl_c().await;
+    let shutdown_signal = tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        _ = main_task_token.cancelled() => Ok(()),
+    };
     match shutdown_signal {
         Ok(_) => {
             info!(component = "shutdown", "Graceful shutdown initiated");

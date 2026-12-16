@@ -1,6 +1,6 @@
 use crate::bead::Bead;
 use crate::braid::{AddBeadStatus, Braid};
-use crate::db::{BeadInsertData, BraidpoolDBTypes, InsertTupleTypes};
+use crate::db::{BeadInsertData, BraidpoolDBTypes, DbAck, InsertTupleTypes};
 use crate::debug;
 use crate::error::BraidError;
 
@@ -23,8 +23,9 @@ pub struct IngestOutcome {
 }
 
 impl IngestOutcome {
-    /// Build the batch DB insert command for the persisted beads .
-    pub fn into_db_command(self) -> Option<BraidpoolDBTypes> {
+    /// Build the batch DB insert command for the persisted beads. Pass `ack` to
+    /// be told the final insert result.
+    pub fn into_db_command(self, ack: Option<DbAck>) -> Option<BraidpoolDBTypes> {
         if self.beads_to_persist.is_empty() {
             return None;
         }
@@ -32,6 +33,7 @@ impl IngestOutcome {
             query: InsertTupleTypes::InsertBeadsBatch {
                 beads: self.beads_to_persist,
                 removed_orphans: self.promoted_orphans,
+                ack,
             },
         })
     }
