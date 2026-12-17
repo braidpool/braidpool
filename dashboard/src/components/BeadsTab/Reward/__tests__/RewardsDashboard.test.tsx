@@ -1,4 +1,10 @@
-import { render, screen, waitFor, act } from '@testing-library/react';
+import {
+  render,
+  screen,
+  waitFor,
+  act,
+  fireEvent,
+} from '@testing-library/react';
 import { RewardsDashboard } from '../RewardsDashboard';
 import { RewardPoint } from '../../lib/Types';
 import { WEBSOCKET_URLS } from '@/URLs';
@@ -203,6 +209,13 @@ describe('RewardsDashboard Component', () => {
         'WebSocket error:',
         expect.any(Event)
       );
+      const chip = screen.getByRole('button', { name: /backend offline/i });
+      expect(chip).toBeInTheDocument();
+
+      fireEvent.click(chip);
+      expect(screen.getByText('Error:')).toBeInTheDocument();
+      expect(screen.getByText('Possible fix:')).toBeInTheDocument();
+      expect(screen.getByText('Technical Details')).toBeInTheDocument();
     });
 
     test('logs disconnection', async () => {
@@ -301,6 +314,9 @@ describe('RewardsDashboard Component', () => {
         'object',
         { invalid: 'data' }
       );
+      expect(
+        screen.getByText(/Invalid reward data format/i)
+      ).toBeInTheDocument();
     });
 
     test('ignores non-reward_update messages', async () => {
@@ -341,6 +357,7 @@ describe('RewardsDashboard Component', () => {
         'WebSocket JSON error:',
         expect.any(SyntaxError)
       );
+      expect(screen.getByText(/Failed to parse data/i)).toBeInTheDocument();
     });
   });
 });

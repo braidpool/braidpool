@@ -1,7 +1,9 @@
 import React, { useRef, useEffect, useState } from 'react';
 import * as d3 from 'd3';
 import { Loader, WifiOff } from 'lucide-react';
-import ContextualError from '../common/ContextualError';
+import ContextualError, {
+  ContextualErrorSeverity,
+} from '../common/ContextualError';
 import {
   GraphData,
   GraphNode,
@@ -74,6 +76,10 @@ const GraphVisualization: React.FC = () => {
   const [graphData, setGraphData] = useState<GraphData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [errorSeverity, setErrorSeverity] =
+    useState<ContextualErrorSeverity>('error');
+  const [errorLine, setErrorLine] = useState<string | undefined>(undefined);
+  const [errorHint, setErrorHint] = useState<string | undefined>(undefined);
   const [errorDetails, setErrorDetails] = useState<unknown>(null);
   const [connectionStatus, setConnectionStatus] = useState<
     'connecting' | 'connected' | 'disconnected' | 'error'
@@ -211,17 +217,24 @@ const GraphVisualization: React.FC = () => {
         setLoading(false);
         setError(null);
         setErrorDetails(null);
+        setErrorLine(undefined);
+        setErrorHint(undefined);
         hasLoaded = true;
       } catch (err) {
         if (!mounted || fetchGen !== myGen) return;
+        const msg = err instanceof Error ? err.message : String(err);
         console.error('[BraidPoolDAG] loadDAG failed:', err);
-        setError('Failed to load DAG data from node');
+        setError('Failed to load DAG data');
+        setErrorSeverity('error');
+        setErrorLine(`Failed to fetch DAG data from node: ${msg}`);
+        setErrorHint(
+          `Check that the Braidpool node RPC is responding at ${WEBSOCKET_URLS.NODE_RPC_WS}.`
+        );
         setErrorDetails({
           component: 'BraidPoolDAG',
           action: 'loadDAG',
           endpoint: WEBSOCKET_URLS.NODE_RPC_WS,
-          error: err instanceof Error ? err.message : String(err),
-          hint: `Make sure the node is running at ${WEBSOCKET_URLS.NODE_RPC_WS}`,
+          error: msg,
         });
         setLoading(false);
       }
@@ -304,13 +317,17 @@ const GraphVisualization: React.FC = () => {
         pending.clear();
         if (!hasLoaded) {
           setLoading(false);
-          setError(`Cannot reach node at ${WEBSOCKET_URLS.NODE_RPC_WS}.`);
+          setError('Node offline');
+          setErrorSeverity('warning');
+          setErrorLine(`Cannot reach node at ${WEBSOCKET_URLS.NODE_RPC_WS}.`);
+          setErrorHint(
+            `Start your Braidpool node (RPC WebSocket at ${WEBSOCKET_URLS.NODE_RPC_WS}) to view the live Bead DAG.`
+          );
           setErrorDetails({
             component: 'BraidPoolDAG',
             action: 'WebSocket connection',
             endpoint: WEBSOCKET_URLS.NODE_RPC_WS,
             closeCode: e.code,
-            hint: `Make sure the node is running at ${WEBSOCKET_URLS.NODE_RPC_WS}`,
           });
         }
         setTimeout(connect, reconnectDelay);
@@ -922,8 +939,25 @@ const GraphVisualization: React.FC = () => {
 
   if (error && !graphData) {
     return (
-      <div className="flex flex-col items-center justify-center h-screen gap-3">
-        <ContextualError message={error} details={errorDetails} />
+      <div className="flex flex-col h-full w-full p-6">
+        <div className="flex justify-end">
+          <ContextualError
+            compact
+            align="right"
+            showNodeHealthLink={errorSeverity === 'error'}
+            severity={errorSeverity}
+            message={error}
+            errorLine={errorLine}
+            hint={errorHint}
+            details={errorDetails}
+          />
+        </div>
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 py-16">
+          <WifiOff className="h-10 w-10 text-gray-500" />
+          <div className="text-gray-400 text-sm">
+            No live DAG data available yet
+          </div>
+        </div>
       </div>
     );
   }

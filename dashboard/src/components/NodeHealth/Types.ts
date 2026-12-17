@@ -91,3 +91,16 @@ export interface BandwidthPanelProps {
   bandwidthHistory: BandwidthHistoryPoint[];
 }
 export type TimeRangeLabel = (typeof TIME_RANGES)[number]['label'];
+
+export interface NodeDiagnosticLog {
+  id: string;
+  timestamp: string;
+  severity: 'warning' | 'error';
+  category: string;
+  method: string;
+  message: string;
+  errorLine: string;
+  hint?: string;
+  code?: string | number;
+  raw?: unknown;
+}
