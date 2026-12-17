@@ -5793,6 +5793,94 @@ mod global_job_store_tests {
         assert_eq!(store.previous_local_tip, Some(first_tip));
     }
 
+    #[tokio::test]
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "The IPC consumer accepts Arc-wrapped Cap'n Proto templates on its local task."
+    )]
+    async fn new_template_id_is_not_published_before_its_template() {
+        use crate::ipc::client::{
+            BlockTemplate as IpcBlockTemplate, BlockTemplateComponents, CoinbaseTemplate,
+        };
+
+        struct TemplateStub;
+        impl crate::mining_capnp::block_template::Server for TemplateStub {}
+
+        let tip = BlockHash::from_byte_array([1; 32]);
+        let block = bitcoin::Block {
+            header: BlockHeader {
+                version: bitcoin::block::Version::TWO,
+                prev_blockhash: tip,
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 0,
+                bits: bitcoin::CompactTarget::from_consensus(0x207fffff),
+                nonce: 0,
+            },
+            txdata: vec![],
+        };
+        let ipc_template = IpcBlockTemplate {
+            template_interface: capnp_rpc::new_client(TemplateStub),
+            components: BlockTemplateComponents {
+                header: vec![],
+                coinbase: CoinbaseTemplate {
+                    version: 0,
+                    sequence: 0,
+                    script_sig_prefix: vec![],
+                    witness: None,
+                    block_reward_remaining: 0,
+                    required_outputs: vec![],
+                    lock_time: 0,
+                },
+                fees: vec![],
+                coinbase_merkle_path: vec![],
+                block_hex: vec![],
+            },
+            processed_block_hex: Some(serialize(&block)),
+        };
+
+        let (template_tx, template_rx) = mpsc::channel(1);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let mut latest_template = Arc::new(Mutex::new(BlockTemplate::default()));
+        let template_handle = Arc::clone(&latest_template);
+        let mut latest_branch = Arc::new(Mutex::new(Vec::new()));
+        let latest_id = Arc::new(Mutex::new(TemplateId::default()));
+        let old_id = TemplateId::default();
+        let consumer = crate::ipc_template_consumer(
+            template_rx,
+            notify_tx,
+            &mut latest_template,
+            &mut latest_branch,
+            Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            Arc::clone(&latest_id),
+            Arc::new(Mutex::new(GlobalJobStore::new(20))),
+            Arc::new(RwLock::new(crate::braid::Braid::new(
+                vec![],
+                PoolNetwork::Cpunet,
+            ))),
+        );
+        let check = async {
+            // Hold the template lock so the consumer stops before it can publish.
+            let template_guard = template_handle.lock().await;
+            template_tx.send(Arc::new(ipc_template)).await.unwrap();
+            // Let the consumer run until it waits for the template lock.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            // The old template is still in place, so the id must not point at the new one yet.
+            assert!(latest_id.try_lock().is_none_or(|id| *id == old_id));
+            drop(template_guard);
+            drop(template_tx);
+            let Some(NotifyCmd::SendToAll { template_id, .. }) = notify_rx.recv().await else {
+                panic!("expected a template notification");
+            };
+            template_id
+        };
+        let (consumer_result, new_id) = tokio::join!(consumer, check);
+        consumer_result.unwrap();
+
+        assert_ne!(new_id, old_id);
+    }
+
     #[test]
     fn previous_tip_moves_only_when_the_hash_changes() {
         let mut store = GlobalJobStore::new(3);
