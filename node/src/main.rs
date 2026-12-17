@@ -833,6 +833,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
     //Running the stratum service
     let spin_lock_ref = ibd_spinlock.clone();
+    let job_store_for_ipc = Arc::clone(&global_job_store);
+    let braid_for_ipc = Arc::clone(&braid);
     tokio::spawn(async move {
         let _res = stratum_server
             .run_stratum_service(
@@ -1037,6 +1039,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 &mut latest_template_merkle_branch_for_ipc.clone(),
                                 template_cache_for_consumer,
                                 latest_template_id_for_consumer,
+                                job_store_for_ipc,
+                                braid_for_ipc,
                             )
                             .await
                             {
