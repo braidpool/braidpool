@@ -44,6 +44,9 @@ const UPSTREAM_EXTRANONCE1_SIZE: usize = 4; // Standard upstream extranonce1 siz
 const COMMITMENT_HISTORY_SIZE: usize = 5; // Number of historical commitments to track
 const REGTEST_SHARE_DIFFICULTY: f64 = 0.01; // Difficulty for the regtest testing network
 
+// Shares on the previous Bitcoin tip stay valid until a bead on the new tip is this many cohorts deep.
+const PREVIOUS_TIP_COHORT_LIMIT: usize = 4;
+
 #[derive(Debug, Clone)]
 pub struct BlockSubmissionRequest {
     /// The template ID that this submission is for
@@ -684,11 +687,13 @@ impl DownstreamClient {
         let rolled_version_bits: Option<&str> = param_array.get(5).and_then(|v| v.as_str());
 
         //Acquiring lock on the mining map and fetching the submitted job from the memory
-        let (submitted_job, template_id) = {
+        let (submitted_job, template_id, local_job_tip) = {
             let job_mapping = global_job_store.lock().await;
 
             // Try string lookup first (upstream jobs)
-            if let Ok((job, tid)) = job_mapping.get_by_string_job_id(job_id_str) {
+            let (job, template_id) = if let Ok((job, tid)) =
+                job_mapping.get_by_string_job_id(job_id_str)
+            {
                 debug!(
                     jobid = job_id_str,
                     mode = "upstream",
@@ -735,8 +740,48 @@ impl DownstreamClient {
                     }
                 };
                 (job, templateid)
+            };
+
+            let local_job_tip = if job.is_upstream_job {
+                LocalJobTip::Current
+            } else {
+                job_mapping.local_job_tip(job.blocktemplate.previousblockhash)
+            };
+            (job, template_id, local_job_tip)
+        };
+
+        // Checked outside the braid write lock, so a few beads can land before this share's bead is added.
+        let stale_tip = match local_job_tip {
+            LocalJobTip::Current => false,
+            LocalJobTip::Older => true,
+            LocalJobTip::Previous {
+                new_tip,
+                since_bead,
+            } => {
+                let expired = swarm_handler
+                    .lock()
+                    .await
+                    .has_bead_on_at_depth(new_tip, PREVIOUS_TIP_COHORT_LIMIT, since_bead)
+                    .await;
+                if expired {
+                    global_job_store.lock().await.expire_previous_tip(new_tip);
+                }
+                expired
             }
         };
+        if stale_tip {
+            warn!(
+                connection_id = %connection_id_hex,
+                job_id = %job_id_str,
+                job_prev_blockhash = %submitted_job.blocktemplate.previousblockhash,
+                "Rejecting stale share: the braid has moved on to a newer Bitcoin tip"
+            );
+            self.share_counters.stale += 1;
+            return Err(StratumErrors::MiningJobNotFound {
+                job_id: None,
+                template_id: Some(template_id),
+            });
+        }
 
         if submitted_job.is_upstream_job {
             return self
@@ -2135,6 +2180,24 @@ pub struct GlobalJobStore {
     job_id_to_template: HashMap<u64, TemplateId>,
     next_job_id: u64,
     capacity: usize,
+    local_tip: Option<BlockHash>,
+    previous_local_tip: Option<BlockHash>,
+    // Braid bead count when this node saw the tip change; only later cohorts count toward the limit.
+    // This assumes bead indices only grow while the node runs.
+    tip_change_bead_count: usize,
+    // Once shares on the previous tip are stale they stay stale until the next tip.
+    previous_tip_expired: bool,
+}
+
+/// Where a local job's previous block hash sits relative to the current Bitcoin tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalJobTip {
+    Current,
+    Previous {
+        new_tip: BlockHash,
+        since_bead: usize,
+    },
+    Older,
 }
 
 impl GlobalJobStore {
@@ -2144,6 +2207,10 @@ impl GlobalJobStore {
             job_id_to_template: HashMap::new(),
             next_job_id: 0,
             capacity: capacity.max(1),
+            local_tip: None,
+            previous_local_tip: None,
+            tip_change_bead_count: 0,
+            previous_tip_expired: false,
         }
     }
 
@@ -2270,6 +2337,40 @@ impl GlobalJobStore {
             .filter(|(_, tid)| **tid == *template_id)
             .map(|(&id, _)| id)
             .max()
+    }
+
+    /// The Bitcoin tip of the latest template.
+    pub(crate) fn local_tip(&self) -> Option<BlockHash> {
+        self.local_tip
+    }
+
+    /// Record the Bitcoin tip of a new template and keep the tip before it.
+    pub(crate) fn update_local_tip(&mut self, tip: BlockHash, braid_bead_count: usize) {
+        if self.local_tip != Some(tip) {
+            self.previous_local_tip = self.local_tip.replace(tip);
+            self.tip_change_bead_count = braid_bead_count;
+            self.previous_tip_expired = false;
+        }
+    }
+
+    fn local_job_tip(&self, job_tip: BlockHash) -> LocalJobTip {
+        match self.local_tip {
+            None => LocalJobTip::Current,
+            Some(tip) if tip == job_tip => LocalJobTip::Current,
+            Some(tip) if self.previous_local_tip == Some(job_tip) && !self.previous_tip_expired => {
+                LocalJobTip::Previous {
+                    new_tip: tip,
+                    since_bead: self.tip_change_bead_count,
+                }
+            }
+            Some(_) => LocalJobTip::Older,
+        }
+    }
+
+    fn expire_previous_tip(&mut self, new_tip: BlockHash) {
+        if self.local_tip == Some(new_tip) {
+            self.previous_tip_expired = true;
+        }
     }
 }
 
@@ -2777,7 +2878,6 @@ impl Notifier {
                             continue;
                         }
                     }
-                    let current_template_id = latest_template_id.lock().await.clone();
                     let connection_entry = {
                         let current_downstream_mapping = downstream_connection_map.read().await;
                         current_downstream_mapping
@@ -2796,6 +2896,17 @@ impl Notifier {
                     };
                     let connection_id_hex = format!("{:x}", connection_entry.connection_id);
 
+                    let (current_template_id, latest_template, latest_template_merkle_branch) = {
+                        // Match the template consumer's lock order to read one snapshot.
+                        let id_guard = latest_template_id.lock().await;
+                        let template_guard = latest_template_arc.lock().await;
+                        let merkle_guard = latest_template_merkle_branch_arc.lock().await;
+                        (
+                            id_guard.clone(),
+                            template_guard.clone(),
+                            merkle_guard.clone(),
+                        )
+                    };
                     let is_empty_template = match current_template_id {
                         TemplateId::Braidpool(0) => true,
                         TemplateId::Upstream(ref s) if s == "0" => true,
@@ -2810,13 +2921,6 @@ impl Notifier {
                         continue; // Skip but keep notifier running
                     }
 
-                    // Hold both locks simultaneously (same order as ipc_template_consumer)
-                    // so the (template, merkle-branch) pair is always consistent.
-                    let (latest_template, latest_template_merkle_branch) = {
-                        let template_guard = latest_template_arc.lock().await;
-                        let merkle_guard = latest_template_merkle_branch_arc.lock().await;
-                        (template_guard.clone(), merkle_guard.clone())
-                    };
                     if latest_template.transactions.is_empty() {
                         warn!(
                             "Empty template for {}, will receive next upstream job",
@@ -5123,6 +5227,148 @@ mod test {
         assert_eq!(client.share_counters.invalid, 0);
     }
 
+    fn bead_on_tip(
+        tip: BlockHash,
+        nonce: u32,
+        parents: &[&crate::bead::Bead],
+    ) -> crate::bead::Bead {
+        let mut bead = crate::bead::Bead::default();
+        bead.block_header.prev_blockhash = tip;
+        bead.block_header.nonce = nonce;
+        for parent in parents {
+            bead.committed_metadata.parents.push(compute_block_hash(
+                &parent.block_header,
+                PoolNetwork::Cpunet,
+            ));
+            bead.committed_metadata
+                .parent_bead_timestamps
+                .0
+                .push(parent.committed_metadata.start_timestamp);
+        }
+        bead
+    }
+
+    /// A swarm whose braid is a chain with one bead per entry, built on that Bitcoin tip.
+    async fn swarm_with_chain(
+        tips: &[BlockHash],
+    ) -> (Arc<Mutex<SwarmHandler>>, Arc<RwLock<braid::Braid>>) {
+        let mut braid = braid::Braid::new(vec![], PoolNetwork::Cpunet);
+        let mut previous: Option<crate::bead::Bead> = None;
+        for (nonce, tip) in tips.iter().enumerate() {
+            let parents: Vec<_> = previous.iter().collect();
+            let bead = bead_on_tip(*tip, nonce as u32, &parents);
+            braid.extend(&bead);
+            previous = Some(bead);
+        }
+        let braid = Arc::new(RwLock::new(braid));
+        let (_db, db_tx) = DBHandler::new_in_memory(PoolNetwork::Cpunet).await.unwrap();
+        let (swarm, _rx) = SwarmHandler::new(Arc::clone(&braid), db_tx, DashboardEvents::new());
+        (Arc::new(Mutex::new(swarm)), braid)
+    }
+
+    /// Submits the valid test share on `job_id` and reports whether it was rejected as stale.
+    async fn submit_is_stale(
+        map: Arc<Mutex<GlobalJobStore>>,
+        job_id: u64,
+        swarm: Arc<Mutex<SwarmHandler>>,
+    ) -> bool {
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        client.authorized = true;
+        client.extranonce1 = hex::decode("000000009495ac08").unwrap();
+        let (submission_tx, mut submission_rx) = mpsc::unbounded_channel();
+        client.block_submission_tx = Some(submission_tx);
+        let params = json!([
+            "bitaxe",
+            job_id.to_string(),
+            "0000000003000000",
+            "68df7e33",
+            "00000003"
+        ]);
+        let result = client
+            .handle_submit(&params, map, 1, swarm, None, None, None)
+            .await;
+        assert_eq!(client.share_counters.invalid, 0);
+        if client.share_counters.stale == 1 {
+            assert!(matches!(
+                result,
+                Err(StratumErrors::MiningJobNotFound { .. })
+            ));
+            assert!(submission_rx.try_recv().is_err());
+            assert_eq!(client.share_counters.accepted, 0);
+            true
+        } else {
+            assert!(submission_rx.try_recv().is_ok());
+            assert_eq!(client.share_counters.accepted, 1);
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn test_previous_tip_share_respects_cohort_limit() {
+        let new_tip = BlockHash::from_byte_array([9; 32]);
+        let newer_tip = BlockHash::from_byte_array([10; 32]);
+        // (tips seen after the job's tip, chain of beads where true means built on new_tip, stale)
+        let cases: [(&[BlockHash], &[bool], bool); 6] = [
+            (&[], &[true; 10], false),
+            (&[new_tip], &[false, true, true, true], false),
+            (&[new_tip], &[false, true, true, true, true], true),
+            // Beads on the job's tip between new-tip beads do not hold the share back.
+            (&[new_tip], &[false, true, false, true, false, true], true),
+            (&[new_tip], &[false; 5], false),
+            (&[new_tip, newer_tip], &[], true),
+        ];
+        for (later_tips, chain, stale) in cases {
+            let (map, job_id, _) = job_store_with_entry().await;
+            let job_tip = {
+                let mut store = map.lock().await;
+                let job_tip = store
+                    .get_by_job_id(job_id)
+                    .unwrap()
+                    .blocktemplate
+                    .previousblockhash;
+                store.update_local_tip(job_tip, 0);
+                for tip in later_tips {
+                    store.update_local_tip(*tip, 0);
+                }
+                job_tip
+            };
+            let tips: Vec<BlockHash> = chain
+                .iter()
+                .map(|&on_new| if on_new { new_tip } else { job_tip })
+                .collect();
+            let (swarm, _) = swarm_with_chain(&tips).await;
+            assert_eq!(submit_is_stale(map, job_id, swarm).await, stale);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_previous_tip_stays_stale_after_cohorts_merge() {
+        let new_tip = BlockHash::from_byte_array([9; 32]);
+        let (map, job_id, _) = job_store_with_entry().await;
+        let job_tip = {
+            let mut store = map.lock().await;
+            let job_tip = store
+                .get_by_job_id(job_id)
+                .unwrap()
+                .blocktemplate
+                .previousblockhash;
+            store.update_local_tip(job_tip, 0);
+            store.update_local_tip(new_tip, 0);
+            job_tip
+        };
+        let (swarm, braid) = swarm_with_chain(&[job_tip, new_tip, new_tip, new_tip, new_tip]).await;
+        assert!(submit_is_stale(Arc::clone(&map), job_id, Arc::clone(&swarm)).await);
+
+        // A late bead on the genesis merges the later cohorts, so the new-tip beads are no longer deep.
+        {
+            let mut braid = braid.write().await;
+            let genesis = braid.beads[0].clone();
+            braid.extend(&bead_on_tip(job_tip, 100, &[&genesis]));
+            assert!(!braid.has_bead_on_at_depth(new_tip, PREVIOUS_TIP_COHORT_LIMIT, 0));
+        }
+        assert!(submit_is_stale(map, job_id, swarm).await);
+    }
+
     #[tokio::test]
     async fn test_share_counter_unauthorized_submit_counts_invalid() {
         // authorized stays false (default) — the auth gate rejects before params
@@ -5448,6 +5694,135 @@ mod test {
 #[cfg(test)]
 mod global_job_store_tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "The IPC consumer accepts Arc-wrapped Cap'n Proto templates on its local task."
+    )]
+    async fn ipc_templates_update_tip_before_job_dispatch() {
+        use crate::ipc::client::{
+            BlockTemplate as IpcBlockTemplate, BlockTemplateComponents, CoinbaseTemplate,
+        };
+
+        struct TemplateStub;
+        impl crate::mining_capnp::block_template::Server for TemplateStub {}
+
+        let (template_tx, template_rx) = mpsc::channel(2);
+        let (notify_tx, mut notify_rx) = mpsc::channel(2);
+        let first_tip = BlockHash::from_byte_array([1; 32]);
+        let second_tip = BlockHash::from_byte_array([2; 32]);
+        for tip in [first_tip, second_tip] {
+            let block = bitcoin::Block {
+                header: BlockHeader {
+                    version: bitcoin::block::Version::TWO,
+                    prev_blockhash: tip,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 0,
+                    bits: bitcoin::CompactTarget::from_consensus(0x207fffff),
+                    nonce: 0,
+                },
+                txdata: vec![],
+            };
+            let ipc_template = IpcBlockTemplate {
+                template_interface: capnp_rpc::new_client(TemplateStub),
+                components: BlockTemplateComponents {
+                    header: vec![],
+                    coinbase: CoinbaseTemplate {
+                        version: 0,
+                        sequence: 0,
+                        script_sig_prefix: vec![],
+                        witness: None,
+                        block_reward_remaining: 0,
+                        required_outputs: vec![],
+                        lock_time: 0,
+                    },
+                    fees: vec![],
+                    coinbase_merkle_path: vec![tip.to_byte_array().to_vec()],
+                    block_hex: vec![],
+                },
+                processed_block_hex: Some(serialize(&block)),
+            };
+            template_tx.try_send(Arc::new(ipc_template)).unwrap();
+        }
+        drop(template_tx);
+
+        let mut latest_template = Arc::new(Mutex::new(BlockTemplate::default()));
+        let mut latest_branch = Arc::new(Mutex::new(Vec::new()));
+        let latest_id = Arc::new(Mutex::new(TemplateId::default()));
+        let template_cache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let job_store = Arc::new(Mutex::new(GlobalJobStore::new(20)));
+        crate::ipc_template_consumer(
+            template_rx,
+            notify_tx,
+            &mut latest_template,
+            &mut latest_branch,
+            Arc::clone(&template_cache),
+            Arc::clone(&latest_id),
+            Arc::clone(&job_store),
+            Arc::new(RwLock::new(crate::braid::Braid::new(
+                vec![],
+                PoolNetwork::Cpunet,
+            ))),
+        )
+        .await
+        .unwrap();
+
+        for tip in [first_tip, second_tip] {
+            let Some(NotifyCmd::SendToAll {
+                template,
+                template_id,
+                merkle_branch_coinbase,
+                ..
+            }) = notify_rx.recv().await
+            else {
+                panic!("expected a template notification");
+            };
+            assert_eq!(template.previousblockhash, tip);
+            assert_eq!(merkle_branch_coinbase, [tip.to_byte_array().to_vec()]);
+            assert!(template_cache.lock().await.contains_key(&template_id));
+            if tip == second_tip {
+                assert_eq!(*latest_id.lock().await, template_id);
+                assert_eq!(latest_template.lock().await.previousblockhash, tip);
+                assert_eq!(*latest_branch.lock().await, merkle_branch_coinbase);
+            }
+        }
+        let store = job_store.lock().await;
+        assert!(store.jobs.is_empty());
+        assert_eq!(store.local_tip, Some(second_tip));
+        assert_eq!(store.previous_local_tip, Some(first_tip));
+    }
+
+    #[test]
+    fn previous_tip_moves_only_when_the_hash_changes() {
+        let mut store = GlobalJobStore::new(3);
+        let first_tip = BlockHash::from_byte_array([1; 32]);
+        let second_tip = BlockHash::from_byte_array([2; 32]);
+        let third_tip = BlockHash::from_byte_array([3; 32]);
+        let previous = |new_tip, since_bead| LocalJobTip::Previous {
+            new_tip,
+            since_bead,
+        };
+
+        assert_eq!(store.local_job_tip(first_tip), LocalJobTip::Current);
+        store.update_local_tip(first_tip, 0);
+        assert_eq!(store.local_job_tip(first_tip), LocalJobTip::Current);
+
+        store.update_local_tip(second_tip, 5);
+        store.update_local_tip(second_tip, 9);
+        assert_eq!(store.local_job_tip(first_tip), previous(second_tip, 5));
+        assert_eq!(store.local_job_tip(second_tip), LocalJobTip::Current);
+
+        // Expiring for a tip that is no longer current changes nothing.
+        store.expire_previous_tip(first_tip);
+        assert_eq!(store.local_job_tip(first_tip), previous(second_tip, 5));
+        store.expire_previous_tip(second_tip);
+        assert_eq!(store.local_job_tip(first_tip), LocalJobTip::Older);
+
+        store.update_local_tip(third_tip, 12);
+        assert_eq!(store.local_job_tip(first_tip), LocalJobTip::Older);
+        assert_eq!(store.local_job_tip(second_tip), previous(third_tip, 12));
+    }
 
     fn dummy_job() -> Arc<JobDetails> {
         Arc::new(JobDetails {

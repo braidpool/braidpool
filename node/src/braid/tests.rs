@@ -2520,3 +2520,66 @@ fn test_get_beads_after_returns_parents_before_children() {
         }
     }
 }
+
+#[test]
+fn test_has_bead_on_at_depth() {
+    use bitcoin::hashes::Hash;
+    let network = PoolNetwork::Cpunet;
+    let old_tip = bitcoin::BlockHash::from_byte_array([1; 32]);
+    let new_tip = bitcoin::BlockHash::from_byte_array([2; 32]);
+    let bead_on = |tip, nonce, parents: &[&Bead]| {
+        let mut bead = Bead::default();
+        bead.block_header.prev_blockhash = tip;
+        bead.block_header.nonce = nonce;
+        for parent in parents {
+            bead.committed_metadata
+                .parents
+                .push(compute_block_hash(&parent.block_header, network));
+            bead.committed_metadata
+                .parent_bead_timestamps
+                .0
+                .push(parent.committed_metadata.start_timestamp);
+        }
+        bead
+    };
+
+    // A chain of cohorts: old, old, new, old, new, old (newest last).
+    let mut braid = Braid::new(vec![], network);
+    let mut chain = vec![bead_on(old_tip, 0, &[])];
+    for (nonce, tip) in [
+        (1, old_tip),
+        (2, new_tip),
+        (3, old_tip),
+        (4, new_tip),
+        (5, old_tip),
+    ] {
+        let bead = bead_on(tip, nonce, &[chain.last().unwrap()]);
+        chain.push(bead);
+    }
+    for bead in &chain {
+        braid.extend(bead);
+    }
+    // The deepest new-tip bead is 4 cohorts from the end.
+    assert!(braid.has_bead_on_at_depth(new_tip, 4, 0));
+    assert!(!braid.has_bead_on_at_depth(new_tip, 5, 0));
+    assert!(braid.has_bead_on_at_depth(old_tip, 6, 0));
+    // The scan stops at cohorts made only of beads older than `since_bead`.
+    assert!(!braid.has_bead_on_at_depth(old_tip, 6, 1));
+    assert!(!braid.has_bead_on_at_depth(new_tip, 4, 3));
+
+    // Two siblings, one per tip, share a cohort; a child of both puts that cohort at depth 2.
+    let parent = chain.last().unwrap().clone();
+    let old_sibling = bead_on(old_tip, 6, &[&parent]);
+    let new_sibling = bead_on(new_tip, 7, &[&parent]);
+    braid.extend(&old_sibling);
+    braid.extend(&new_sibling);
+    braid.extend(&bead_on(old_tip, 8, &[&old_sibling, &new_sibling]));
+    assert!(braid.has_bead_on_at_depth(new_tip, 2, 6));
+    assert!(!braid.has_bead_on_at_depth(new_tip, 3, 6));
+
+    // A late bead on the first bead merges every later cohort into one, so the depth drops.
+    assert!(braid.has_bead_on_at_depth(new_tip, 4, 0));
+    braid.extend(&bead_on(old_tip, 9, &[&chain[0]]));
+    assert!(!braid.has_bead_on_at_depth(new_tip, 2, 0));
+    assert!(braid.has_bead_on_at_depth(new_tip, 1, 0));
+}
