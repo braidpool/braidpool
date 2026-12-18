@@ -34,6 +34,11 @@ anyhow = { workspace = true }
 socket2 = { version = "0.5", features = ["all"] }
 reqwest = { workspace = true }
 braidpool-common = {path = "../braidpool-common"}
+tokio-rustls = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 
 [build-dependencies]
 capnpc = "0.24.0"

@@ -302,12 +302,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
         info!("Skipping IBD invoking, currently in audit mode.")
     }
     //Initializing stratum server
+    let stratum_hostname = stratum_config.hostname.clone();
     let mut stratum_server = Server::new(
         stratum_config,
         connection_mapping.clone(),
         Some(block_submission_tx),
         network,
     );
+    // Parsing optional tls port and config options required .
+    if let (Some(tls_port), Some(cert), Some(key)) = (
+        args.stratum_tls_port,
+        args.stratum_tls_cert.clone(),
+        args.stratum_tls_key.clone(),
+    ) {
+        if tls_port == args.stratum_port {
+            return Err(
+                format!("--stratum-tls-port {tls_port} must differ from --stratum-port").into(),
+            );
+        }
+        let acceptor = node::stratum::tls_executor::tls_acceptor_from_files(
+            cert,
+            key,
+            node::stratum::tls_executor::CERTIFICATE_RELOAD_INTERVAL,
+        )?;
+        let tls_listener =
+            tokio::net::TcpListener::bind(format!("{stratum_hostname}:{tls_port}")).await?;
+        for endpoint in node::utils::server_endpoints(&stratum_hostname, tls_port, "stratum+ssl") {
+            info!(endpoint = %endpoint, "Stratum TLS listener is listening");
+        }
+        stratum_server.set_tls_incoming(node::stratum::tls_executor::spawn_tls_listener(
+            tls_listener,
+            acceptor,
+            node::stratum::tls_executor::TLS_HANDSHAKE_TIMEOUT,
+        ));
+    }
 
     let (main_shutdown_tx, _main_shutdown_rx) =
         mpsc::channel::<tokio::signal::unix::SignalKind>(32);

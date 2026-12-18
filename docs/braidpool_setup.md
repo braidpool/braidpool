@@ -67,6 +67,23 @@ You can find all available command-line arguments in [node/src/cli.rs](https://g
 -   `--ipc-socket <PATH>`: Specifies the path to the UNIX domain socket file (should be the same as bitcoin node).
 -   `--network <NETWORK>`: Sets the network. Valid options are `mainnet`, `testnet4`, `signet`, and `cpunet`. The default is `mainnet`.
 
+#### Stratum over TLS (recommended)
+
+Miners outside your LAN can connect with `stratum+ssl://host:<tls-port>` so the job and
+payout username cannot be rewritten in transit. The plain `--stratum-port` (default 3333)
+keeps working. Pass all three flags together; the TLS port must differ from the plain port:
+
+```
+cargo run -- --network cpunet \
+  --stratum-tls-port 3334 \
+  --stratum-tls-cert {PATH_TO_CERT}.pem \
+  --stratum-tls-key  {PATH_TO_PRIV_KEY}.pem
+```
+
+The node refuses to start if the certificate or key cannot be read or do not match. The
+files are checked every minute and reloaded when they change, so a renewed certificate
+needs no restart; a renewal that fails to parse keeps the previous certificate.
+
 ## For probing current braidpool-node 
 - `braidpool-cli` crate can be utilized for accessing current braid-state including information about the `bead-count`,`bead-by-beadhash`,`tips` etc.
 ```
