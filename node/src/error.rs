@@ -594,7 +594,11 @@ impl std::error::Error for UnsupportedNetworkError {}
 /// Callers drop the bead: it is not parked as an orphan and not persisted
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeadValidationError {
-    /// The header hash does not meet the compact target stored in `bits`.
+    /// The bead's `weak_target` is easier than the lowest difficulty the network allows
+    /// ([`crate::PLACEHOLDER_WEAK_TARGET`] until difficulty adjustment lands), so the work it
+    /// claims is not enough to count.
+    WeakTargetTooEasy,
+    /// The header hash does not meet the bead's committed `weak_target`.
     InsufficientProofOfWork,
     /// The same parent hash is listed more than once.
     DuplicateParents,
@@ -627,6 +631,9 @@ pub enum BeadValidationError {
 impl fmt::Display for BeadValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BeadValidationError::WeakTargetTooEasy => {
+                write!(f, "bead weak_target is easier than the minimum difficulty")
+            }
             BeadValidationError::InsufficientProofOfWork => {
                 write!(f, "bead proof of work does not meet the header target")
             }

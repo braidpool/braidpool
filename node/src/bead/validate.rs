@@ -5,15 +5,17 @@
 
 use std::cmp::Ordering;
 
-use bitcoin::Target;
+use bitcoin::{CompactTarget, Target};
 
 use crate::bead::Bead;
 use crate::config::PoolNetwork;
 use crate::error::BeadValidationError;
+use crate::PLACEHOLDER_WEAK_TARGET;
 
 /// Checks a received bead before it is added to the braid.
 ///
-/// The header hash, under `network`'s rules, must meet `bead.committed_metadata.weak_target`. Parents
+/// The bead's `weak_target` must be no easier than [`PLACEHOLDER_WEAK_TARGET`] (the lowest
+/// difficulty allowed for now), and the header hash, under `network`'s rules, must meet it. Parents
 /// must be unique and in strictly ascending hash order, and
 /// `parent_bead_timestamps` must have one entry per parent.
 ///
@@ -30,6 +32,11 @@ use crate::error::BeadValidationError;
 pub fn validate_bead(bead: &Bead, network: PoolNetwork) -> Result<(), BeadValidationError> {
     let header = &bead.block_header;
     let target = Target::from_compact(bead.committed_metadata.weak_target);
+    // `weak_target` is self-declared, so bound it: no easier than the lowest difficulty the
+    // network allows. Without this, a bead could claim the maximum target and need no work.
+    if target > Target::from_compact(CompactTarget::from_consensus(PLACEHOLDER_WEAK_TARGET)) {
+        return Err(BeadValidationError::WeakTargetTooEasy);
+    }
     if !target.is_met_by(network.block_hash(header)) {
         return Err(BeadValidationError::InsufficientProofOfWork);
     }
@@ -60,7 +67,7 @@ pub fn validate_bead(bead: &Bead, network: PoolNetwork) -> Result<(), BeadValida
 mod tests {
     use super::*;
     use crate::utils::create_test_bead;
-    use bitcoin::{BlockHash, CompactTarget};
+    use bitcoin::BlockHash;
 
     fn assert_variant(result: Result<(), BeadValidationError>, expected: &BeadValidationError) {
         match result {
@@ -83,6 +90,31 @@ mod tests {
             validate_bead(&bead, PoolNetwork::Cpunet),
             &BeadValidationError::InsufficientProofOfWork,
         );
+    }
+
+    #[test]
+    fn validate_bead_rejects_weak_target_easier_than_minimum() {
+        let mut bead = create_test_bead(1, None);
+        // 0xffff << 240: a valid compact target above the minimum, so any hash would meet it.
+        let too_easy = CompactTarget::from_consensus(0x2100ffff);
+        assert!(
+            Target::from_compact(too_easy)
+                > Target::from_compact(CompactTarget::from_consensus(PLACEHOLDER_WEAK_TARGET)),
+            "fixture must be easier than the floor"
+        );
+        bead.committed_metadata.weak_target = too_easy;
+        assert_variant(
+            validate_bead(&bead, PoolNetwork::Cpunet),
+            &BeadValidationError::WeakTargetTooEasy,
+        );
+    }
+
+    #[test]
+    fn validate_bead_accepts_weak_target_at_the_minimum() {
+        let mut bead = create_test_bead(1, None);
+        bead.committed_metadata.weak_target =
+            CompactTarget::from_consensus(PLACEHOLDER_WEAK_TARGET);
+        assert!(validate_bead(&bead, PoolNetwork::Cpunet).is_ok());
     }
 
     #[test]
