@@ -174,7 +174,7 @@ pub fn create_test_bead(nonce: u32, prev_hash: Option<BlockHash>) -> Bead {
     if let Some(hash) = prev_hash {
         parent_hash_set.push(hash);
     }
-    let weak_target = CompactTarget::from_consensus(486604799);
+    let weak_target = CompactTarget::from_consensus(EASIEST_COMPACT_TARGET);
     let min_target = CompactTarget::from_consensus(486604799);
     let time_val = Time::from_consensus(TEST_START_TIMESTAMP).unwrap();
     let parent_bead_timestamps = if prev_hash.is_some() {
@@ -182,8 +182,9 @@ pub fn create_test_bead(nonce: u32, prev_hash: Option<BlockHash>) -> Bead {
     } else {
         TimeVec(Vec::new())
     };
-    let payout_address =
-        crate::config::CoinbaseConfig::from_network(PoolNetwork::Cpunet).pool_payout_address;
+    let payout_address = crate::config::CoinbaseConfig::from_network(PoolNetwork::Cpunet)
+        .expect("cpunet has a default payout address")
+        .pool_payout_address;
     let test_committed_metadata: CommittedMetadata = CommittedMetadata {
         comm_pub_key: public_key,
         min_target: min_target,

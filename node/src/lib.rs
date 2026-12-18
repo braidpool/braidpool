@@ -35,6 +35,12 @@ pub const GLOBAL_JOB_STORE_CAPACITY: usize = 20;
 /// Sized for realistic pool deployments; large proxy operators will need a higher value.
 pub const MAX_DOWNSTREAM_CONNECTIONS: usize = 10_000;
 
+/// Compact `weak_target` committed in every bead until difficulty adjustment lands .
+///
+/// `0x207fffff` is the easiest target a Bitcoin-style network allows, so any bead whose
+/// header meets the template `bits` also meets it, and `validate_bead` accepts it.
+pub const PLACEHOLDER_WEAK_TARGET: u32 = 0x207fffff;
+
 use crate::{
     bead::{validate::validate_bead, Bead},
     braid::{AddBeadStatus, Braid},
@@ -364,8 +370,10 @@ impl SwarmHandler {
         }
         debug!(tip_indices = ?braid_data.tips, tip_hashes = ?parent_hash_set,
             "Tips before extending the Braid");
+        // Placeholder: the easiest target a Bitcoin-style network allows (regtest pow limit), so
+        // every bead `handle_submit` admits also meets it, whatever the network's `bits`.
         //TODO:This will be replaced via the allotted `WeakShareDifficulty` after Difficulty adjustment
-        let weak_target = CompactTarget::from_unprefixed_hex("1d00ffff").unwrap();
+        let weak_target = CompactTarget::from_consensus(PLACEHOLDER_WEAK_TARGET);
         //Mindiff
         let min_target = CompactTarget::from_unprefixed_hex("1d00ffff").unwrap();
         //Job sent time before downstream starts mining

@@ -327,13 +327,14 @@ pub mod test_utility_functions {
         let current_time =
             bitcoin::absolute::Time::from_consensus(crate::utils::TEST_START_TIMESTAMP).unwrap();
 
-        let _address =
-            crate::config::CoinbaseConfig::from_network(PoolNetwork::Cpunet).pool_payout_address;
+        let _address = crate::config::CoinbaseConfig::from_network(PoolNetwork::Cpunet)
+            .expect("cpunet has a default payout address")
+            .pool_payout_address;
         let public_key = random_public_key;
         let socket: String = String::from("127.0.0.1");
         let time_hash_set = TimeVec(Vec::new());
         let parent_hash_set: Vec<BlockHash> = Vec::new();
-        let weak_target = CompactTarget::from_unprefixed_hex("1d00ffff").unwrap();
+        let weak_target = CompactTarget::from_consensus(crate::utils::EASIEST_COMPACT_TARGET);
         let min_target = CompactTarget::from_unprefixed_hex("1d00ffff").unwrap();
         let time_val = current_time;
 

@@ -591,8 +591,7 @@ impl std::error::Error for UnsupportedNetworkError {}
 
 /// A received bead failed a check that must pass before it can enter the braid.
 ///
-/// Callers drop the bead: it is not parked as an orphan, not persisted, and it
-/// does not increase the sending peer's score.
+/// Callers drop the bead: it is not parked as an orphan and not persisted
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeadValidationError {
     /// The header hash does not meet the compact target stored in `bits`.

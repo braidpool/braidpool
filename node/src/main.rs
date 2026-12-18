@@ -1150,7 +1150,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               let result_bead: Result<Bead, bitcoin::consensus::encode::Error> = deserialize(&message.data);
                               match result_bead {
                                   Ok(bead) => {
-                                      let network = braid.read().await.network;
                                       if let Err(error) = validate_bead(&bead, network) {
                                           warn!(
                                               error = %error,
@@ -1627,13 +1626,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         }
                                     };
                                     for bead in beads.into_iter() {
-                                        let network = braid.read().await.network;
                                         if let Err(error) = validate_bead(&bead, network) {
                                             warn!(
                                                 error = %error,
                                                 peer = %peer,
                                                 "Dropping sync bead that failed validation"
                                             );
+                                            // The sync response comes over an authenticated connection,
+                                            // so the peer that served the bead is penalized.
+                                            {
+                                                let mut peer_manager = peer_manager_arc.write().await;
+                                                peer_manager.penalize_for_invalid_bead(&peer);
+                                            }
                                             continue;
                                         }
                                         let mut braid_data = braid.write().await;

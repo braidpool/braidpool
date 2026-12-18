@@ -1,8 +1,7 @@
 //! Checks applied to beads received from peers or RPC before they enter the braid.
 //!
-//! Timestamp values are not used to accept or reject beads: consensus stays timestamp-independent
-//! Target-range / difficulty adjustment, gossipsub policy, genesis policy, and Schnorr signatures are
-//! separate work and plug into [`validate_bead`] later.
+//! Timestamp values never order or weigh beads. The only timestamp rule is structural, each
+//! parent timestamp must equal that parent's own `start_timestamp` (`Braid::check_parent_timestamps`).
 
 use std::cmp::Ordering;
 
@@ -14,7 +13,7 @@ use crate::error::BeadValidationError;
 
 /// Checks a received bead before it is added to the braid.
 ///
-/// The header hash, under `network`'s rules, must meet `header.bits`. Parents
+/// The header hash, under `network`'s rules, must meet `bead.committed_metadata.weak_target`. Parents
 /// must be unique and in strictly ascending hash order, and
 /// `parent_bead_timestamps` must have one entry per parent.
 ///
@@ -27,11 +26,10 @@ use crate::error::BeadValidationError;
 ///
 /// # Errors
 /// [`BeadValidationError`] when any check fails. The caller must drop the bead
-/// without parking it, persisting it, or increasing the sender's peer score.
+/// without parking it or persisting it.
 pub fn validate_bead(bead: &Bead, network: PoolNetwork) -> Result<(), BeadValidationError> {
     let header = &bead.block_header;
-    // TODO: wait for #330 to complete to compare against ideal difficulty
-    let target = Target::from_compact(header.bits);
+    let target = Target::from_compact(bead.committed_metadata.weak_target);
     if !target.is_met_by(network.block_hash(header)) {
         return Err(BeadValidationError::InsufficientProofOfWork);
     }

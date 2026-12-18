@@ -2507,7 +2507,11 @@ fn test_get_beads_after_returns_parents_before_children() {
             .collect();
         for (index, parents) in parent_relationships.iter().enumerate() {
             for &parent in parents.iter() {
-                beads[index].committed_metadata.parents.push(hashes[parent]);
+                let parent_timestamp = beads[parent].committed_metadata.start_timestamp;
+                let metadata = &mut beads[index].committed_metadata;
+                metadata.parents.push(hashes[parent]);
+                // `extend` requires one timestamp per parent, matching that parent.
+                metadata.parent_bead_timestamps.0.push(parent_timestamp);
             }
         }
 
