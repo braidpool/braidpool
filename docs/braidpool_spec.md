@@ -4,7 +4,7 @@
 Herein we present the specification for a decentralized mining pool we name
 "Braidpool". For background information and general considerations please read
 [General Considerations for Decentralized Mining
-Pools](https://github.com/mcelrath/braidcoin/blob/master/general_considerations.md)
+Pools](general_considerations.md)
 which has relevant general discussion omitted from this document.  The sections
 below correspond to the sections in that document, describing how Braidpool will
 solve each of the indicated issues.  Orthogonal considerations including
@@ -256,7 +256,7 @@ that he generates an orphan and reduces the profit of the pool.
 Summing it all up, the number of shares $s$ for a given bead is given by:
 
 $$
-s = \frac{1}{x (1-P_{\ge 2})}
+s = \frac{(1-P_{\ge 2})}{x}
 $$
 
 Where $x_b \le x \le x_0$ is the [miner-selected
