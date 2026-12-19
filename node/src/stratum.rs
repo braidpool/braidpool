@@ -2706,7 +2706,7 @@ impl Notifier {
                                 job_id = %numeric_job_id,
                                 latency_us = %latency_us,
                                 queue_depth = %queue_depth,
-                                "mining.notify delivered to miner"
+                                "mining.notify enqueued for miner"
                             );
                             trace!(
                                 connection_id = %connection_id_hex,
@@ -2757,7 +2757,7 @@ impl Notifier {
                                             job_id = %job_notification.job_id,
                                             latency_us = %latency_us,
                                             queue_depth = %queue_depth,
-                                            "mining.notify (upstream) delivered to new miner"
+                                            "mining.notify (upstream) enqueued for new miner"
                                         );
                                     }
                                     Err(e) => {
@@ -2927,7 +2927,7 @@ impl Notifier {
                                 job_id = %numeric_job_id,
                                 latency_us = %latency_us,
                                 queue_depth = %queue_depth,
-                                "mining.notify delivered to new miner"
+                                "mining.notify enqueued for new miner"
                             );
                         }
                         Err(error) => {
@@ -3068,7 +3068,7 @@ impl Notifier {
                                 job_id = %upstream_job_id,
                                 latency_us = %latency_us,
                                 queue_depth = %queue_depth,
-                                "mining.notify (upstream) delivered to miner"
+                                "mining.notify (upstream) enqueued for miner"
                             );
                         }
                     }
@@ -3897,7 +3897,11 @@ impl Server {
                     match msg_option {
                         Some(message) => {
                             if message == DISCONNECT_SIGNAL {
-                                info!(peer = %peer_addr, "Received explicit disconnect signal");
+                                info!(
+                                    peer = %peer_addr,
+                                    pending_messages = downstream_receiver.len(),
+                                    "Received disconnect signal; closing connection with messages still queued"
+                                );
                                 break;
                             }
                             debug!("Sending to {}: {}", peer_addr, message);
@@ -3905,7 +3909,12 @@ impl Server {
                                 std::time::Duration::from_secs(5),
                                 stream_writer.write_all(format!("{}\n", message).as_bytes())
                             ).await {
-                                error!("Write error to {}: {}", peer_addr, e);
+                                error!(
+                                    peer = %peer_addr,
+                                    pending_messages = downstream_receiver.len(),
+                                    error = %e,
+                                    "Write timed out; closing connection with messages still queued"
+                                );
                                 break;
                             }
                         }
