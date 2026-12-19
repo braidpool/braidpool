@@ -3897,7 +3897,11 @@ impl Server {
                     match msg_option {
                         Some(message) => {
                             if message == DISCONNECT_SIGNAL {
-                                info!(peer = %peer_addr, "Received explicit disconnect signal");
+                                info!(
+                                    peer = %peer_addr,
+                                    undelivered = downstream_receiver.len(),
+                                    "Received explicit disconnect signal; dropping queued jobs before delivery"
+                                );
                                 break;
                             }
                             debug!("Sending to {}: {}", peer_addr, message);
@@ -3905,7 +3909,12 @@ impl Server {
                                 std::time::Duration::from_secs(5),
                                 stream_writer.write_all(format!("{}\n", message).as_bytes())
                             ).await {
-                                error!("Write error to {}: {}", peer_addr, e);
+                                error!(
+                                    peer = %peer_addr,
+                                    undelivered = downstream_receiver.len(),
+                                    error = %e,
+                                    "Write error; dropping queued jobs before delivery"
+                                );
                                 break;
                             }
                         }
