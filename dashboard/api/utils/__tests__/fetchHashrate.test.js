@@ -97,6 +97,21 @@ describe('fetchHashrateStats (difficulty)', () => {
     expect(mockClient.send).not.toHaveBeenCalled();
   });
 
+  it('invokes onError and onSuccess callbacks when provided', async () => {
+    const onError = jest.fn();
+    const onSuccess = jest.fn();
+    const rpcErr = new Error('RPC down');
+    rpcWithEnv.mockRejectedValueOnce(rpcErr);
+
+    await fetchHashrateStats(mockWSS, { onError, onSuccess });
+    expect(onError).toHaveBeenCalledWith(rpcErr);
+    expect(onSuccess).not.toHaveBeenCalled();
+
+    rpcWithEnv.mockResolvedValueOnce(65_000_000_000_000);
+    await fetchHashrateStats(mockWSS, { onError, onSuccess });
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
   it('does not send to clients that are not OPEN', async () => {
     mockWSS.clients = new Set();
     rpcWithEnv.mockResolvedValueOnce(65_000_000_000_000);

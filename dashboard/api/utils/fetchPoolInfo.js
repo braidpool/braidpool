@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-export async function fetchPoolInfo() {
+export async function fetchPoolInfo({ onError, onSuccess } = {}) {
   try {
     const [poolInfoResponse, poolHashResponse] = await Promise.all([
       axios.get(`${process.env.MEMPOOL_URL}/api/v1/mining/pools/1w`),
@@ -62,9 +62,11 @@ export async function fetchPoolInfo() {
     );
 
     console.log(structuredData);
+    onSuccess?.();
     return structuredData;
   } catch (error) {
     console.error('Failed to fetch pool info:', error.message);
+    onError?.(error);
     return null;
   }
 }
