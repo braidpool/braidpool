@@ -32,6 +32,9 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, error, info, trace, warn};
 
 pub const DISCONNECT_SIGNAL: &str = "!!!_INTERNAL_DISCONNECT_SIGNAL_!!!";
+/// Bounded capacity of each miner's outbound channel.
+/// Referenced at both channel-creation and queue-depth calculation sites so they stay in sync.
+const DOWNSTREAM_CHANNEL_CAPACITY: usize = 1024;
 const PREFIX_EXHAUSTION_WARNING_THRESHOLD: u16 = 60000;
 const PREFIX_MAX_VALUE: u16 = u16::MAX; // Maximum prefix value in audit mode
 const PREFIX_BYTES_SIZE: usize = 2; // Size of prefix in bytes
@@ -478,6 +481,7 @@ impl DownstreamClient {
                     let notification_sent_res = notification_sender
                         .send(NotifyCmd::SendLatestTemplateToNewDownstream {
                             new_downstream_addr: peer_addr.clone(),
+                            requested_at: std::time::Instant::now(),
                         })
                         .await;
                     match notification_sent_res {
@@ -1841,10 +1845,20 @@ impl DownstreamClient {
         #[allow(unused)]
         let minimum_difficulty = config_map.get("minimum-difficulty.value").or(None);
         //Rollable version bits required by downstream
-        let version_rolling_mask = config_map.get("version-rolling.mask").or(None);
+        // BIP310: the mask is optional and defaults to the full mask "ffffffff".
+        let default_version_rolling_mask = json!("ffffffff");
+        // Version-rolling params count only when the miner requests the extension.
+        let version_rolling_requested = feature_names.iter().any(|f| f == "version-rolling");
+        let version_rolling_mask = match config_map.get("version-rolling.mask") {
+            Some(mask) if version_rolling_requested => Some(mask),
+            None if version_rolling_requested => Some(&default_version_rolling_mask),
+            _ => None,
+        };
         //Minimum bits rollable of version
-        let version_rolling_min_bit_count =
-            config_map.get("version-rolling.min-bit-count").or(None);
+        let version_rolling_min_bit_count = config_map
+            .get("version-rolling.min-bit-count")
+            .filter(|_| version_rolling_requested);
+        let mut rollable_version_bits = None;
         if let Some(mask_value) = version_rolling_mask {
             let mut mask_bytes: [u8; 4] = [0u8; 4];
             let version_rolling_mask_str = match mask_value.as_str() {
@@ -1864,45 +1878,44 @@ impl DownstreamClient {
                 }
             };
             //Intersecting with the bits provided by the pool and miner's suggested one
-            let final_rollable_version_bits = u32::from_be_bytes(mask_bytes) & 0x1FFFE000;
             // `0x1FFFE000` is a reasonable default as it allows all 16 version bits to be used in `hex`
-            self.version_rolling_mask = Some(format!("{:08x}", final_rollable_version_bits));
-            info!(
-                "Set version_rolling_mask: {:08x}",
-                final_rollable_version_bits
-            );
+            rollable_version_bits = Some(u32::from_be_bytes(mask_bytes) & 0x1FFFE000);
         }
+        // BIP310 defines `version-rolling.min-bit-count` as an integer >= 0.
+        let mut min_bit_count = None;
         if let Some(min_bit_count_value) = version_rolling_min_bit_count {
-            let mut mask_bytes: [u8; 4] = [0u8; 4];
-            let version_rolling_min_bit_count_str = match min_bit_count_value.as_str() {
-                Some(s) => s,
+            match min_bit_count_value
+                .as_u64()
+                .and_then(|count| u32::try_from(count).ok())
+            {
+                Some(count) => min_bit_count = Some(count),
                 None => {
                     return Err(StratumErrors::VersionrollingMinBitCountHexParseError {
-                        error: "version-rolling.min-bit-count is not a string".to_string(),
+                        error: "version-rolling.min-bit-count is not a non-negative integer"
+                            .to_string(),
                     });
                 }
-            };
-            match hex::decode_to_slice(version_rolling_min_bit_count_str, &mut mask_bytes) {
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(StratumErrors::VersionrollingMinBitCountHexParseError {
-                        error: error.to_string(),
-                    });
-                }
-            };
-            self.version_rolling_min_bit = Some(u32::from_be_bytes(mask_bytes));
+            }
         }
+        // Save only once the whole request is valid, so the state matches this reply.
+        self.version_rolling_mask = rollable_version_bits.map(|bits| format!("{:08x}", bits));
+        self.version_rolling_min_bit = min_bit_count;
         self.channel_configured = true;
+        // version-rolling is true only when it was requested and a mask was negotiated.
+        let mut result = json!({
+            "minimum-difficulty": false,
+            "version-rolling": self.version_rolling_mask.is_some(),
+        });
+        if let Some(mask) = &self.version_rolling_mask {
+            info!("Set version_rolling_mask: {}", mask);
+            result["version-rolling.mask"] = json!(mask);
+            result["version-rolling.min-bit-count"] =
+                json!(self.version_rolling_min_bit.unwrap_or(0));
+        }
         Ok(StratumResponses::StandardResponse {
             std_response: StandardResponse {
                 id: Some(client_request_id),
-                result: Some(json!({
-                    "minimum-difficulty":false,
-                    "version-rolling": true,
-                    "version-rolling.mask":self.version_rolling_mask.clone().unwrap_or("1fffe000".to_string()),
-                    "version-rolling.min-bit-count":self.version_rolling_min_bit.unwrap_or(0)
-
-                })),
+                result: Some(result),
                 error: None,
             },
         })
@@ -2047,12 +2060,15 @@ pub enum NotifyCmd {
         template: BlockTemplate,
         merkle_branch_coinbase: Vec<Vec<u8>>,
         template_id: TemplateId,
+        template_ready_at: std::time::Instant,
     },
     SendLatestTemplateToNewDownstream {
         new_downstream_addr: String,
+        requested_at: std::time::Instant,
     },
     SendUpstreamJob {
         job_notification: crate::stratum::JobNotification,
+        ready_at: std::time::Instant,
     },
     BroadcastDifficulty {
         difficulty: f64,
@@ -2586,6 +2602,7 @@ impl Notifier {
                     template,
                     merkle_branch_coinbase,
                     template_id,
+                    template_ready_at,
                 } => {
                     debug!(
                         template_id = %template_id,
@@ -2680,6 +2697,17 @@ impl Notifier {
                                 "Failed to send job to peer"
                             );
                         } else {
+                            let latency_us = template_ready_at.elapsed().as_micros();
+                            let queue_depth =
+                                DOWNSTREAM_CHANNEL_CAPACITY - connection_info.sender.capacity();
+                            debug!(
+                                connection_id = %connection_id_hex,
+                                peer = %peer_adr,
+                                job_id = %numeric_job_id,
+                                latency_us = %latency_us,
+                                queue_depth = %queue_depth,
+                                "mining.notify enqueued for miner"
+                            );
                             trace!(
                                 connection_id = %connection_id_hex,
                                 peer = %peer_adr,
@@ -2692,6 +2720,7 @@ impl Notifier {
 
                 NotifyCmd::SendLatestTemplateToNewDownstream {
                     new_downstream_addr,
+                    requested_at,
                 } => {
                     if let Some(cache_lock) = &upstream_cache {
                         let cache = cache_lock.read().await;
@@ -2720,9 +2749,15 @@ impl Notifier {
                                 .await
                                 {
                                     Ok(_) => {
+                                        let latency_us = requested_at.elapsed().as_micros();
+                                        let queue_depth = DOWNSTREAM_CHANNEL_CAPACITY
+                                            - connection_entry.sender.capacity();
                                         debug!(
                                             peer = %new_downstream_addr,
-                                            "Successfully sent cached upstream job"
+                                            job_id = %job_notification.job_id,
+                                            latency_us = %latency_us,
+                                            queue_depth = %queue_depth,
+                                            "mining.notify (upstream) enqueued for new miner"
                                         );
                                     }
                                     Err(e) => {
@@ -2814,7 +2849,7 @@ impl Notifier {
                         .await
                         .latest_job_id_for(&current_template_id);
 
-                    let serialized_notification: Result<String, StratumErrors> =
+                    let serialized_notification: Result<(u64, String), StratumErrors> =
                         match job_notification {
                             Ok(job) => {
                                 let numeric_job_id = match existing_job_id {
@@ -2864,15 +2899,15 @@ impl Notifier {
                                         job.clean_jobs
                                     ]),
                                 };
-                                serde_json::to_string(&job_notification_response).map_err(|_| {
-                                    StratumErrors::JobNotificationNotConstructed {
+                                serde_json::to_string(&job_notification_response)
+                                    .map(|serialized| (numeric_job_id, serialized))
+                                    .map_err(|_| StratumErrors::JobNotificationNotConstructed {
                                         job_template: latest_template.clone(),
-                                    }
-                                })
+                                    })
                             }
                             Err(error) => Err(error),
                         };
-                    let job_notification = match serialized_notification {
+                    let (numeric_job_id, job_notification) = match serialized_notification {
                         Ok(job) => job,
                         Err(error) => {
                             error!(
@@ -2883,7 +2918,18 @@ impl Notifier {
                         }
                     };
                     match connection_entry.sender.send(job_notification).await {
-                        Ok(_) => {}
+                        Ok(_) => {
+                            let latency_us = requested_at.elapsed().as_micros();
+                            let queue_depth =
+                                DOWNSTREAM_CHANNEL_CAPACITY - connection_entry.sender.capacity();
+                            debug!(
+                                peer = %new_downstream_addr,
+                                job_id = %numeric_job_id,
+                                latency_us = %latency_us,
+                                queue_depth = %queue_depth,
+                                "mining.notify enqueued for new miner"
+                            );
+                        }
                         Err(error) => {
                             return Err(StratumErrors::NotifyMessageNotSent {
                                 error: error.to_string(),
@@ -2894,7 +2940,10 @@ impl Notifier {
                     }
                 }
 
-                NotifyCmd::SendUpstreamJob { job_notification } => {
+                NotifyCmd::SendUpstreamJob {
+                    job_notification,
+                    ready_at,
+                } => {
                     let compact_bits = match job_notification.parsed_bits {
                         Some(bits) => bits,
                         None => {
@@ -3011,9 +3060,15 @@ impl Notifier {
                         {
                             error!("Failed to send upstream job to {}: {}", peer_addr, e);
                         } else {
-                            info!(
-                                "Sent upstream job {} to {} (bits: {})",
-                                upstream_job_id, peer_addr, job_notification.nbits
+                            let latency_us = ready_at.elapsed().as_micros();
+                            let queue_depth =
+                                DOWNSTREAM_CHANNEL_CAPACITY - downstream_channel.sender.capacity();
+                            debug!(
+                                peer = %peer_addr,
+                                job_id = %upstream_job_id,
+                                latency_us = %latency_us,
+                                queue_depth = %queue_depth,
+                                "mining.notify (upstream) enqueued for miner"
                             );
                         }
                     }
@@ -3717,7 +3772,7 @@ impl Server {
                          //Communication bridge between swarm and stratum service
                          let swarm_handler_arc_ref = Arc::clone(&swarm_handler);
                          //downstream channel for server2client communication to take place
-                         let (downstream_tx,mut downstream_rx) = mpsc::channel(1024);
+                         let (downstream_tx,mut downstream_rx) = mpsc::channel(DOWNSTREAM_CHANNEL_CAPACITY);
                          let (control_tx, control_rx) = mpsc::channel(10);
                          //adding the new connection to the connection map
                          self.downstream_connection_mapping
@@ -3842,7 +3897,11 @@ impl Server {
                     match msg_option {
                         Some(message) => {
                             if message == DISCONNECT_SIGNAL {
-                                info!(peer = %peer_addr, "Received explicit disconnect signal");
+                                info!(
+                                    peer = %peer_addr,
+                                    pending_messages = downstream_receiver.len(),
+                                    "Received disconnect signal; closing connection with messages still queued"
+                                );
                                 break;
                             }
                             debug!("Sending to {}: {}", peer_addr, message);
@@ -3850,7 +3909,12 @@ impl Server {
                                 std::time::Duration::from_secs(5),
                                 stream_writer.write_all(format!("{}\n", message).as_bytes())
                             ).await {
-                                error!("Write error to {}: {}", peer_addr, e);
+                                error!(
+                                    peer = %peer_addr,
+                                    pending_messages = downstream_receiver.len(),
+                                    error = %e,
+                                    "Write timed out; closing connection with messages still queued"
+                                );
                                 break;
                             }
                         }
@@ -3972,7 +4036,7 @@ impl Server {
 #[cfg(test)]
 //Unit tests specific to stratum service
 mod test {
-    use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+    use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration, time::Instant};
 
     use super::*;
     use crate::{
@@ -3991,6 +4055,8 @@ mod test {
         net::{TcpListener, TcpStream},
         sync::{mpsc, RwLock},
     };
+
+    const TEST_VALID_NONCE: u32 = 3;
 
     #[tokio::test]
     async fn test_connection_mapping_prefix_allocation() {
@@ -4486,10 +4552,7 @@ mod test {
     async fn submit_work_no_version_rolling() {
         use crate::config::PoolNetwork;
         // Tests BIP310 version rolling end-to-end: configure mask, construct job,
-        // grind a valid nonce, submit, assert accepted.
-        // Uses bits=207fffff (minimum difficulty) so the nonce grind terminates
-        // in 1-2 iterations on average. The nonce is computed at test time by
-        // replicating handle_submit coinbase construction exactly.
+        // submit a fixed valid nonce, and assert it is accepted.
         //
         // Serialized block produced by this test
         // (extranonce1=000000009495ac08, extranonce2=0000000003000000,
@@ -4641,52 +4704,34 @@ mod test {
             Some("1fffe000")
         );
 
-        // Grind a valid nonce for 207fffff difficulty by replicating handle_submit's
-        // coinbase construction to get the real merkle root.
-        // extranonce1 must be set first (above) so the coinbase matches exactly.
-        let extranonce1_hex_for_grind = hex::encode(&mock_downstream_handler.extranonce1);
-        let extranonce2_for_grind = "0000000003000000";
-        let coinbase_hex_for_grind = format!(
+        // Rebuild the coinbase to construct the expected block with the matching
+        // merkle root. extranonce1 must be set first (above) so it matches exactly.
+        let extranonce1_hex = hex::encode(&mock_downstream_handler.extranonce1);
+        let extranonce2 = "0000000003000000";
+        let coinbase_hex = format!(
             "{}{}{}{}",
             constructed_test_notification_ref.coinbase1,
-            extranonce1_hex_for_grind,
-            extranonce2_for_grind,
+            extranonce1_hex,
+            extranonce2,
             constructed_test_notification_ref.coinbase2,
         );
-        let coinbase_bytes_for_grind = hex::decode(&coinbase_hex_for_grind).unwrap();
-        let mut grind_cursor = Cursor::new(coinbase_bytes_for_grind);
-        let coinbase_tx_for_grind =
-            bitcoin::Transaction::consensus_decode(&mut grind_cursor).unwrap();
-        let merkle_root_bytes_for_grind =
-            calculate_merkle_root(coinbase_tx_for_grind.compute_txid(), &[]);
-        let merkle_root_for_grind = TxMerkleNode::from_byte_array(merkle_root_bytes_for_grind);
+        let coinbase_bytes = hex::decode(&coinbase_hex).unwrap();
+        let mut cursor = Cursor::new(coinbase_bytes);
+        let coinbase_tx = bitcoin::Transaction::consensus_decode(&mut cursor).unwrap();
+        let merkle_root_bytes = calculate_merkle_root(coinbase_tx.compute_txid(), &[]);
+        let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
         // BIP310: miner mask ffffffff & pool limit 0x1FFFE000 = 0x1FFFE000 stored mask.
         // version_bits=0 => final_version = (0x20000000 & !0x1FFFE000) | 0 = 0x20000000
-        let grind_bits = bitcoin::pow::CompactTarget::from_unprefixed_hex("207fffff").unwrap();
-        let grind_target = bitcoin::Target::from_compact(grind_bits);
-        let grind_ntime = u32::from_str_radix("68df7e33", 16).unwrap();
-        let mut valid_nonce: u32 = 0;
-        for nonce in 0u32..=u32::MAX {
-            let grind_header = BlockHeader {
-                version: BlockVersion::from_consensus(536870912),
-                prev_blockhash: test_template_header.prev_blockhash,
-                merkle_root: merkle_root_for_grind,
-                time: grind_ntime,
-                bits: grind_bits,
-                nonce,
-            };
-            if grind_target.is_met_by(compute_block_hash(&grind_header, PoolNetwork::Cpunet)) {
-                valid_nonce = nonce;
-                break;
-            }
-        }
+        let bits = test_template_header.bits;
+        let ntime = u32::from_str_radix("68df7e33", 16).unwrap();
+        let valid_nonce = TEST_VALID_NONCE;
         let valid_nonce_hex = format!("{:08x}", valid_nonce);
 
         let test_submit_request_params = json!([
             "bitaxe",
             numeric_job_id.to_string(),
-            "0000000003000000",
-            "68df7e33",
+            extranonce2,
+            format!("{:08x}", ntime),
             valid_nonce_hex,
             "00000000"
         ]);
@@ -4713,7 +4758,7 @@ mod test {
             }
         }
 
-        let mut complete_coinbase = coinbase_tx_for_grind.clone();
+        let mut complete_coinbase = coinbase_tx.clone();
         complete_coinbase
             .input
             .get_mut(0)
@@ -4723,9 +4768,9 @@ mod test {
         let complete_block_header = BlockHeader {
             version: BlockVersion::from_consensus(536870912),
             prev_blockhash: test_template_header.prev_blockhash,
-            merkle_root: merkle_root_for_grind,
-            time: grind_ntime,
-            bits: grind_bits,
+            merkle_root,
+            time: ntime,
+            bits,
             nonce: valid_nonce,
         };
         let complete_block = bitcoin::Block {
@@ -5056,41 +5101,10 @@ mod test {
         // Must match the extranonce1 embedded in the coinbase built by job_store_with_entry.
         client.extranonce1 = hex::decode("000000009495ac08").unwrap();
 
-        // Replicate handle_submit's coinbase construction to grind a valid nonce
-        let job_map_locked = map.lock().await;
-        let job = job_map_locked.get_by_job_id(job_id).unwrap();
-        let extranonce1_hex = hex::encode(&client.extranonce1);
+        // This deterministic fixture's known-valid nonce is 3.
         let extranonce2 = "0000000003000000";
-        let coinbase_hex = format!(
-            "{}{}{}{}",
-            job.coinbase1, extranonce1_hex, extranonce2, job.coinbase2
-        );
-        let coinbase_bytes = hex::decode(&coinbase_hex).unwrap();
-        let coinbase_tx =
-            bitcoin::Transaction::consensus_decode(&mut Cursor::new(coinbase_bytes)).unwrap();
-        let merkle_root_bytes = calculate_merkle_root(coinbase_tx.compute_txid(), &[]);
-        let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
-        let bits = bitcoin::pow::CompactTarget::from_unprefixed_hex("207fffff").unwrap();
-        let target = bitcoin::Target::from_compact(bits);
         let ntime = 0x68df7e33u32;
-        let prev = job.blocktemplate.previousblockhash;
-        drop(job_map_locked);
-
-        let mut valid_nonce = 0u32;
-        for n in 0u32..=u32::MAX {
-            let h = BlockHeader {
-                version: bitcoin::block::Version::from_consensus(536870912),
-                prev_blockhash: prev,
-                merkle_root,
-                time: ntime,
-                bits,
-                nonce: n,
-            };
-            if target.is_met_by(PoolNetwork::Cpunet.block_hash(&h)) {
-                valid_nonce = n;
-                break;
-            }
-        }
+        let valid_nonce = TEST_VALID_NONCE;
 
         let params = json!([
             "bitaxe",
@@ -5229,6 +5243,205 @@ mod test {
         );
 
         drop(kept_streams);
+    }
+
+    #[tokio::test]
+    async fn test_configure_accepts_integer_min_bit_count() {
+        // The request from the BIP310 example: min-bit-count is an integer.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a BIP310 configure request should be accepted");
+
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], true);
+                assert_eq!(result["version-rolling.mask"], "1fffe000");
+                assert_eq!(result["version-rolling.min-bit-count"], 2);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+        assert_eq!(client.version_rolling_mask.as_deref(), Some("1fffe000"));
+    }
+
+    #[tokio::test]
+    async fn test_configure_with_bad_min_bit_count_leaves_mask_unset() {
+        // BIP310 sends an integer, so the hex string form is rejected.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": "00000002"
+            }
+        ]);
+
+        assert!(client.handle_configure(&request, 1, None).await.is_err());
+        // A rejected configure must not leave version rolling on.
+        assert_eq!(client.version_rolling_mask, None);
+        assert_eq!(client.version_rolling_min_bit, None);
+    }
+
+    #[tokio::test]
+    async fn test_configure_without_mask_uses_bip310_default() {
+        // BIP310: a missing mask defaults to "ffffffff".
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            { "version-rolling.min-bit-count": 2 }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a configure request without a mask should be accepted");
+
+        // ffffffff & 0x1FFFE000, the same mask the reply sends to the miner.
+        assert_eq!(client.version_rolling_mask.as_deref(), Some("1fffe000"));
+        assert_eq!(client.version_rolling_min_bit, Some(2));
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], true);
+                assert_eq!(result["version-rolling.mask"], "1fffe000");
+                assert_eq!(result["version-rolling.min-bit-count"], 2);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_configure_replies_with_negotiated_mask() {
+        // The reply mask must be the negotiated one, the same as the stored mask.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "f8000000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a configure request with a wide mask should be accepted");
+
+        assert_eq!(client.version_rolling_mask.as_deref(), Some("18000000"));
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], true);
+                assert_eq!(result["version-rolling.mask"], "18000000");
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reconfigure_without_version_rolling_turns_it_off() {
+        // The state must follow the latest reply; params without the extension are ignored.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let first = json!([
+            ["version-rolling"],
+            {
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+        let second = json!([
+            ["minimum-difficulty"],
+            {
+                "minimum-difficulty.value": 2048,
+                "version-rolling.mask": "1fffe000",
+                "version-rolling.min-bit-count": 2
+            }
+        ]);
+
+        client
+            .handle_configure(&first, 1, None)
+            .await
+            .expect("the first configure request should be accepted");
+        let response = client
+            .handle_configure(&second, 2, None)
+            .await
+            .expect("the second configure request should be accepted");
+
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], false);
+                assert_eq!(result.get("version-rolling.mask"), None);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+        assert_eq!(client.version_rolling_mask, None);
+        assert_eq!(client.version_rolling_min_bit, None);
+    }
+
+    #[tokio::test]
+    async fn test_configure_minimum_difficulty_only_leaves_rolling_off() {
+        // A request without version-rolling must not enable it.
+        let mut client = DownstreamClient::new(PoolNetwork::Cpunet);
+        let request = json!([
+            ["minimum-difficulty"],
+            { "minimum-difficulty.value": 2048 }
+        ]);
+
+        let response = client
+            .handle_configure(&request, 1, None)
+            .await
+            .expect("a minimum-difficulty configure request should be accepted");
+
+        assert_eq!(client.version_rolling_mask, None);
+        assert_eq!(client.version_rolling_min_bit, None);
+        match response {
+            StratumResponses::StandardResponse { std_response } => {
+                let result = std_response.result.unwrap();
+                assert_eq!(result["version-rolling"], false);
+                assert_eq!(result.get("version-rolling.mask"), None);
+                assert_eq!(result.get("version-rolling.min-bit-count"), None);
+            }
+            _ => panic!("Expected StandardResponse from mining.configure"),
+        }
+    }
+
+    /// `template_ready_at` must survive the `NotifyCmd` channel hop unchanged — if it were
+    /// re-captured after receipt instead of passed through, latency measurements would
+    /// silently exclude time spent queued in the channel.
+    #[tokio::test]
+    async fn template_ready_at_survives_channel_hop() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<NotifyCmd>(1);
+        let sent_at = Instant::now();
+        tx.send(NotifyCmd::SendToAll {
+            template: BlockTemplate::default(),
+            merkle_branch_coinbase: vec![],
+            template_id: TemplateId::default(),
+            template_ready_at: sent_at,
+        })
+        .await
+        .unwrap();
+
+        let NotifyCmd::SendToAll {
+            template_ready_at, ..
+        } = rx.recv().await.unwrap()
+        else {
+            panic!("unexpected variant");
+        };
+        assert_eq!(
+            template_ready_at, sent_at,
+            "instant must not be re-derived after the channel hop"
+        );
     }
 }
 
