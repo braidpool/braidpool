@@ -17,6 +17,15 @@ describe('<AnimatedStatCard />', () => {
     expect(screen.getByText('215.32 TH/s')).toBeInTheDocument();
   });
 
+  it('displays zero and its unit without changing the value', () => {
+    render(<AnimatedStatCard title="Hashrate" value="0.00 EH/s" unit="EH/s" />);
+
+    expect(
+      screen.getByRole('heading', { name: '0.00 EH/s' })
+    ).toHaveTextContent('0.00 EH/s');
+    expect(screen.getByText('EH/s')).toHaveClass('text-gray-400');
+  });
+
   it('renders with empty title and value safely', () => {
     const { container } = render(<AnimatedStatCard title="" value="" />);
     expect(container.querySelector('.rounded-xl')).toBeInTheDocument();
