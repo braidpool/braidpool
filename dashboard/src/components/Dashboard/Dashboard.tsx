@@ -91,7 +91,7 @@ const Dashboard = () => {
       case Page.TRENDS:
         return (
           <div className="p-2">
-            <Card title="Network Trends">
+            <Card>
               <TrendsTab timeRange={DEFAULT_TIME_RANGE} />
             </Card>
           </div>

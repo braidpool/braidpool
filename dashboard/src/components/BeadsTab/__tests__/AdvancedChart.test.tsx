@@ -125,6 +125,43 @@ describe('<AdvancedChart />', () => {
     expect(svg).toBeInTheDocument();
   });
 
+  it('keeps a single zero-valued point visible in compact mode', () => {
+    const data = [{ timestamp: 1000, value: 0 }];
+    renderWithSize(
+      <AdvancedChart
+        data={data}
+        yLabel="Hashrate"
+        unit="EH/s"
+        title="Pool Hashrate"
+        compact
+      />
+    );
+
+    expect(screen.getByTestId('line-chart')).toHaveAttribute(
+      'data-chart-data',
+      JSON.stringify(data)
+    );
+    expect(screen.getByTestId('line')).toHaveAttribute(
+      'data-dot',
+      '[object Object]'
+    );
+    expect(screen.getByTestId('responsive-container').parentElement).toHaveStyle(
+      { height: '270px' }
+    );
+    expect(
+      screen.getByRole('button', { name: 'Download chart' })
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the compact chart height when data is empty', () => {
+    renderWithSize(
+      <AdvancedChart data={[]} yLabel="Hashrate" unit="EH/s" compact />
+    );
+    expect(screen.getByTestId('responsive-container').parentElement).toHaveStyle(
+      { height: '270px' }
+    );
+  });
+
   it('renders chart container', () => {
     const { getByTestId } = renderWithSize(
       <AdvancedChart data={mockData} yLabel="Hashrate" unit="EH/s" />

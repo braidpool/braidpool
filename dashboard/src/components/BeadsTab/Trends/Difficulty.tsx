@@ -65,8 +65,8 @@ export const Difficulty = () => {
   }, []);
 
   return (
-    <div className="space-y-6 ">
-      <div>
+    <div className="space-y-6">
+      <div className="[&_h3]:text-base [&_h3]:font-semibold">
         <AdvancedChart
           data={chartData}
           yLabel="Difficulty"
@@ -85,6 +85,7 @@ export const Difficulty = () => {
             </div>
           }
           downloadFileName="network-difficulty"
+          compact
         />
       </div>
     </div>
