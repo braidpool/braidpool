@@ -20,9 +20,9 @@ describe('<AnimatedStatCard />', () => {
   it('displays zero and its unit without changing the value', () => {
     render(<AnimatedStatCard title="Hashrate" value="0.00 EH/s" unit="EH/s" />);
 
-    expect(screen.getByRole('heading', { name: '0.00 EH/s' })).toHaveTextContent(
-      '0.00 EH/s'
-    );
+    expect(
+      screen.getByRole('heading', { name: '0.00 EH/s' })
+    ).toHaveTextContent('0.00 EH/s');
     expect(screen.getByText('EH/s')).toHaveClass('text-gray-400');
   });
 

@@ -145,9 +145,9 @@ describe('<AdvancedChart />', () => {
       'data-dot',
       '[object Object]'
     );
-    expect(screen.getByTestId('responsive-container').parentElement).toHaveStyle(
-      { height: '270px' }
-    );
+    expect(
+      screen.getByTestId('responsive-container').parentElement
+    ).toHaveStyle({ height: '270px' });
     expect(
       screen.getByRole('button', { name: 'Download chart' })
     ).toBeInTheDocument();
@@ -157,9 +157,9 @@ describe('<AdvancedChart />', () => {
     renderWithSize(
       <AdvancedChart data={[]} yLabel="Hashrate" unit="EH/s" compact />
     );
-    expect(screen.getByTestId('responsive-container').parentElement).toHaveStyle(
-      { height: '270px' }
-    );
+    expect(
+      screen.getByTestId('responsive-container').parentElement
+    ).toHaveStyle({ height: '270px' });
   });
 
   it('renders chart container', () => {

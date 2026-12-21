@@ -192,7 +192,7 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
                 ? 'Loading...'
                 : 'No data'
           }
-                unit="tx"
+          unit="tx"
         />
         <AnimatedStatCard
           title="Avg Fee Rate"
@@ -203,7 +203,7 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
                 ? 'Loading...'
                 : 'No data'
           }
-                unit="sat/vB"
+          unit="sat/vB"
         />
         <AnimatedStatCard
           title="Avg Tx Size"
@@ -214,7 +214,7 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
                 ? 'Loading...'
                 : 'No data'
           }
-                unit="vB"
+          unit="vB"
         />
       </div>
     </div>
