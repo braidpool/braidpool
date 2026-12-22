@@ -10,6 +10,7 @@ import { fetchBlockDetails } from './utils/fetchBlockDetails.js';
 import { fetchAllNodeData } from './utils/fetchBlockChainInfo.js';
 import { fetchPoolInfo } from './utils/fetchPoolInfo.js';
 import { fetchMempoolStats } from './utils/fetchMempoolStats.js';
+import { fetchHashprice } from './utils/fetchHashprice.js';
 dotenv.config();
 
 const PORT = process.env.WS_PORT || 5000;
@@ -125,6 +126,17 @@ async function sendMempoolData() {
     console.error('[Server] fetchMempoolStats failed:', err.message);
   }
 }
+async function sendHashprice() {
+  const history = await fetchHashprice();
+  if (!history) return;
+
+  const payload = JSON.stringify({ type: 'hashprice_update', data: history });
+  wss.clients.forEach((client) => {
+    if (client.readyState === client.OPEN) {
+      client.send(payload);
+    }
+  });
+}
 
 setInterval(() => {
   sendDataToClients().catch((err) =>
@@ -149,6 +161,7 @@ setInterval(() => {
   );
   sendPoolInfo();
   sendMempoolData();
+  sendHashprice();
 }, 30000); // 30-second interval
 
 console.log(`WebSocket server running on ws://localhost:${PORT}`);

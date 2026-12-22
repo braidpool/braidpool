@@ -11,7 +11,7 @@ import {
   Line,
   CartesianGrid,
 } from 'recharts';
-import { GlobalStats, PriceData } from './Types';
+import { GlobalStats, HashpricePoint, PriceData } from './Types';
 import {
   formatLargeNumber,
   formatPrice,
@@ -29,6 +29,13 @@ import { Download } from 'lucide-react';
 import ContextualError from '../common/ContextualError';
 
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'JPY'] as const;
+
+const formatDay = (time: number) =>
+  new Date(time * 1000).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
 
 const BitcoinPriceTracker: React.FC = () => {
   const [currency, setCurrency] = useState<'USD' | 'EUR' | 'GBP' | 'JPY'>(
@@ -48,15 +55,14 @@ const BitcoinPriceTracker: React.FC = () => {
   const [priceHistory, setPriceHistory] = useState<
     { price: number; time: string }[]
   >([]);
-  const [dominanceHistory, setDominanceHistory] = useState<
-    { dominance: number; time: string }[]
-  >([]);
+  const [hashprice, setHashprice] = useState<HashpricePoint[]>([]);
+  const latestHashprice = hashprice[hashprice.length - 1]?.hashprice;
   // MAX_HISTORY_ITEMS is imported from BeadsTab/Constants
   const showSkeletons = loading || !isConnected || (!priceData && !globalStats);
   const currencyRef = useRef(currency);
   const priceRangeChartRef = useRef<HTMLDivElement | null>(null);
   const priceHistoryChartRef = useRef<HTMLDivElement | null>(null);
-  const dominanceChartRef = useRef<HTMLDivElement | null>(null);
+  const hashpriceChartRef = useRef<HTMLDivElement | null>(null);
 
   const handleDownloadPriceRange = () => {
     if (!priceRangeChartRef.current) return;
@@ -71,9 +77,9 @@ const BitcoinPriceTracker: React.FC = () => {
     );
   };
 
-  const handleDownloadDominance = () => {
-    if (!dominanceChartRef.current) return;
-    downloadSvgFromContainer(dominanceChartRef.current, 'btc-dominance-trend');
+  const handleDownloadHashprice = () => {
+    if (!hashpriceChartRef.current) return;
+    downloadSvgFromContainer(hashpriceChartRef.current, 'bitcoin-hashprice');
   };
 
   useEffect(() => {
@@ -137,23 +143,15 @@ const BitcoinPriceTracker: React.FC = () => {
           const timeString = now.toLocaleTimeString();
 
           if (data.data.global_stats) {
-            const dominance = data.data.global_stats.bitcoin_dominance * 100;
             setGlobalStats({
               marketCap: formatLargeNumber(data.data.global_stats.market_cap),
               marketCapChange: data.data.global_stats.market_cap_change,
               activeCryptocurrencies:
                 data.data.global_stats.active_cryptocurrencies,
               activeMarkets: data.data.global_stats.active_markets,
-              bitcoinDominance: dominance,
+              bitcoinDominance: data.data.global_stats.bitcoin_dominance * 100,
               lastUpdated: now.toLocaleString(),
             });
-            if (!isNaN(dominance)) {
-              setDominanceHistory((prev) =>
-                [...prev, { dominance, time: timeString }].slice(
-                  -MAX_HISTORY_ITEMS
-                )
-              );
-            }
           }
 
           setPriceHistory((prev) => {
@@ -166,6 +164,8 @@ const BitcoinPriceTracker: React.FC = () => {
             }
             return prev;
           });
+        } else if (data.type === 'hashprice_update') {
+          setHashprice(data.data);
         }
       } catch (err) {
         console.error('Error parsing WebSocket message:', err);
@@ -521,34 +521,43 @@ const BitcoinPriceTracker: React.FC = () => {
         {/* Market Trends */}
         <div className="flex flex-col">
           <div className="flex items-center gap-2">
-            <p className="font-semibold text-base">BTC Dominance Trend</p>
+            <p className="font-semibold text-base">Hashprice (30d)</p>
             <button
-              onClick={handleDownloadDominance}
+              onClick={handleDownloadHashprice}
               className="p-1.5 rounded text-gray-500 hover:text-gray-300 hover:bg-gray-800 transition-colors"
-              aria-label="Download BTC dominance chart"
+              aria-label="Download hashprice chart"
             >
               <Download className="w-4 h-4" />
             </button>
           </div>
-          <span className="text-sm text-gray-500 mb-3">
-            Bitcoin's share of total crypto market cap over time
+          <span className="text-sm text-gray-500">
+            Expected mining revenue per PH/s per day, in USD
           </span>
+          <p className="text-base mb-3">
+            {latestHashprice === undefined
+              ? '--'
+              : `$${latestHashprice.toFixed(2)}/PH/day`}
+          </p>
 
           <div
-            ref={dominanceChartRef}
+            ref={hashpriceChartRef}
             className="w-full aspect-[4/3] max-w-lg mx-auto border border-gray-700 rounded-lg"
           >
             <ResponsiveContainer width="99%" height="100%">
               <LineChart
-                data={dominanceHistory}
+                data={hashprice}
                 margin={{ left: 10, right: 30, top: 20, bottom: 20 }}
               >
                 <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="time" tick={{ fontSize: 10 }} />
+                <XAxis
+                  dataKey="time"
+                  tick={{ fontSize: 10 }}
+                  tickFormatter={formatDay}
+                />
                 <YAxis
                   domain={['auto', 'auto']}
                   tick={{ fontSize: 10 }}
-                  tickFormatter={(value) => `${Number(value).toFixed(2)}%`}
+                  tickFormatter={(value) => `$${Number(value).toFixed(0)}`}
                 />
                 <Tooltip
                   contentStyle={{
@@ -556,14 +565,14 @@ const BitcoinPriceTracker: React.FC = () => {
                     border: '1px solid #ccc',
                   }}
                   formatter={(value) => [
-                    `${Number(value).toFixed(2)}%`,
-                    'BTC Dominance',
+                    `$${Number(value).toFixed(2)}/PH/day`,
+                    'Hashprice',
                   ]}
-                  labelFormatter={(label) => `Time: ${label}`}
+                  labelFormatter={(label) => formatDay(Number(label))}
                 />
                 <Line
                   type="monotone"
-                  dataKey="dominance"
+                  dataKey="hashprice"
                   stroke="#f7931a"
                   dot={false}
                   isAnimationActive={false}

@@ -162,39 +162,30 @@ describe('BitcoinPriceTracker', () => {
     });
   });
 
-  it('plots BTC dominance history from global stats', async () => {
+  it('plots hashprice history from the server', async () => {
     render(<BitcoinPriceTracker />);
-    const sendDominance = (bitcoin_dominance: number) =>
-      MockWebSocket.mockMessage({
-        type: 'bitcoin_update',
-        data: {
-          price: { USD: { current: 50000, high24h: 51000, low24h: 49000 } },
-          global_stats: {
-            market_cap: 1000000000000,
-            market_cap_change: 2.5,
-            active_cryptocurrencies: 10000,
-            active_markets: 500,
-            bitcoin_dominance,
-          },
-        },
-      });
     act(() => {
       MockWebSocket.mockOpen();
-      sendDominance(0.45);
-      sendDominance(0.5);
+      MockWebSocket.mockMessage({
+        type: 'hashprice_update',
+        data: [
+          { time: 1795392000, hashprice: 21.5 },
+          { time: 1795478400, hashprice: 19.8 },
+        ],
+      });
     });
 
     await waitFor(() => {
-      expect(screen.getByText('BTC Dominance Trend')).toBeInTheDocument();
-      const dominanceChart = screen
-        .getByLabelText('Download BTC dominance chart')
-        .closest('.flex-col')!
-        .querySelector('[data-testid="linechart"]')!;
-      const points = JSON.parse(dominanceChart.getAttribute('data-points')!);
-      expect(points.map((p: { dominance: number }) => p.dominance)).toEqual([
-        45, 50,
-      ]);
+      expect(screen.getByText('$19.80/PH/day')).toBeInTheDocument();
     });
+    const hashpriceChart = screen
+      .getByLabelText('Download hashprice chart')
+      .closest('.flex-col')!
+      .querySelector('[data-testid="linechart"]')!;
+    const points = JSON.parse(hashpriceChart.getAttribute('data-points')!);
+    expect(points.map((p: { hashprice: number }) => p.hashprice)).toEqual([
+      21.5, 19.8,
+    ]);
   });
 
   it('fetches transactions on mount and periodically', async () => {

@@ -5,6 +5,11 @@ export interface PriceData {
   currencySymbol: string;
 }
 
+export interface HashpricePoint {
+  time: number;
+  hashprice: number;
+}
+
 export interface GlobalStats {
   marketCap: string;
   marketCapChange: number;
