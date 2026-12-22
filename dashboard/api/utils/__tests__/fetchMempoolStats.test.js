@@ -57,7 +57,7 @@ describe('fetchMempoolStats', () => {
       avgHeight: 800000,
       timestamp: 1640995200, // Jan 1, 2022 00:00:00 UTC
       avgFees: 25000000, // 0.25 BTC in satoshis
-      USD: 11250.25,
+      USD: 45000, // BTC price in USD at this block
     },
   ];
 
@@ -89,6 +89,25 @@ describe('fetchMempoolStats', () => {
       '75th': undefined,
       '90th': undefined,
       max: undefined,
+    });
+  });
+
+  it('should price the latest block fees with the block USD price', async () => {
+    axios.get
+      .mockResolvedValueOnce({ data: mockStatsData })
+      .mockResolvedValueOnce({ data: mockFeesData })
+      .mockResolvedValueOnce({ data: mockOneMinuteBlockData })
+      .mockResolvedValueOnce({ data: mockBlockFeesData })
+      .mockResolvedValueOnce(mockCurrencyRates) // USD
+      .mockResolvedValueOnce(mockCurrencyRates) // EUR
+      .mockResolvedValueOnce(mockCurrencyRates); // JPY
+
+    const result = await fetchMempoolStats();
+
+    expect(result?.block_fee_history[0]).toMatchObject({
+      height: 800000,
+      btc: 0.25,
+      usd: 11250,
     });
   });
 
