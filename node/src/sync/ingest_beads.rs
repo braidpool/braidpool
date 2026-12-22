@@ -3,6 +3,7 @@ use crate::braid::{AddBeadStatus, Braid};
 use crate::db::{BeadInsertData, BraidpoolDBTypes, DbAck, InsertTupleTypes};
 use crate::debug;
 use crate::error::BraidError;
+use crate::warn;
 
 /// Beads are resolved into [`BeadInsertData`] without re-referring to braid
 /// for additional [`PeerManager`] updates such as peer_score.
@@ -18,6 +19,9 @@ pub struct IngestOutcome {
     /// or it can be non-extendable as being orphan bead any other reason should suffice
     /// for an error.
     pub invalid: usize,
+    /// Count of beads that failed [`validate_bead`](crate::bead::validate::validate_bead).
+    /// Kept apart from `invalid` because only bead sync penalizes these.
+    pub failed_validation: usize,
     /// Count of beads newly added (for peer reward).
     pub added: usize,
 }
@@ -66,6 +70,10 @@ pub fn ingest_beads(braid: &mut Braid, beads: &[Bead]) -> Result<IngestOutcome, 
                     .extend(BeadInsertData::resolve_many(braid, &promoted_orphans)?);
             }
             AddBeadStatus::InvalidBead => outcome.invalid += 1,
+            AddBeadStatus::FailedValidation(error) => {
+                warn!(error = %error, "Dropping bead that failed validation");
+                outcome.failed_validation += 1;
+            }
             AddBeadStatus::DagAlreadyContainsBead => {
                 debug!("Received a bead already present in DAG.");
             }
@@ -75,4 +83,25 @@ pub fn ingest_beads(braid: &mut Braid, beads: &[Bead]) -> Result<IngestOutcome, 
         }
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PoolNetwork;
+    use crate::utils::create_test_bead;
+
+    #[test]
+    fn a_bead_failing_validation_is_counted_apart_from_invalid_beads() {
+        let mut braid = Braid::new(vec![create_test_bead(1, None)], PoolNetwork::Cpunet);
+        let mut bead = create_test_bead(2, None);
+        bead.committed_metadata.weak_target = bitcoin::CompactTarget::from_consensus(0x2100ffff);
+
+        let outcome = ingest_beads(&mut braid, &[bead]).unwrap();
+
+        assert_eq!(outcome.failed_validation, 1);
+        assert_eq!(outcome.invalid, 0);
+        assert_eq!(outcome.added, 0);
+        assert!(outcome.beads_to_persist.is_empty());
+    }
 }

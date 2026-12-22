@@ -723,6 +723,10 @@ impl AuditDAG {
                     // for a reason but and now retrying to submit that share again
                     bead_added = false;
                 }
+                AddBeadStatus::FailedValidation(error) => {
+                    error!(composite_hash = %composite_hash, error = %error, "Invalid bead");
+                    return Err(format!("Invalid bead: {error}"));
+                }
                 AddBeadStatus::InvalidBead => {
                     error!(
                         composite_hash = %composite_hash,
