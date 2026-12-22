@@ -11,9 +11,6 @@ beforeEach(() => {
   process.env = {
     ...originalEnv,
     MEMPOOL_URL: 'https://mempool.space',
-    BITCOIN_PRICE_URL:
-      'https://api.coinbase.com/v2/exchange-rates?currency=BTC&rates=',
-    BITCOIN_PRICE_URL_SUFFIX: '',
   };
 });
 
@@ -34,10 +31,6 @@ describe('fetchMempoolStats', () => {
     hourFee: 10,
     economyFee: 5,
     minimumFee: 1,
-  };
-
-  const mockBinancePriceData = {
-    price: '45000.50',
   };
 
   const mockOneMinuteBlockData = [
@@ -61,12 +54,12 @@ describe('fetchMempoolStats', () => {
     },
   ];
 
-  const mockCurrencyRates = {
-    data: {
-      data: {
-        amount: '45000.50',
-      },
-    },
+  const mockPrices = {
+    time: 1640995200,
+    USD: 45000.5,
+    EUR: 41000,
+    GBP: 35000,
+    JPY: 6500000,
   };
 
   it('should handle empty one minute block data array', async () => {
@@ -75,9 +68,7 @@ describe('fetchMempoolStats', () => {
       .mockResolvedValueOnce({ data: mockFeesData })
       .mockResolvedValueOnce({ data: [] }) // Empty array
       .mockResolvedValueOnce({ data: mockBlockFeesData })
-      .mockResolvedValueOnce(mockCurrencyRates) // USD
-      .mockResolvedValueOnce(mockCurrencyRates) // EUR
-      .mockResolvedValueOnce(mockCurrencyRates); // JPY
+      .mockResolvedValueOnce({ data: mockPrices });
 
     const result = await fetchMempoolStats();
 
@@ -89,6 +80,36 @@ describe('fetchMempoolStats', () => {
       '75th': undefined,
       '90th': undefined,
       max: undefined,
+    });
+  });
+
+  it('should return BTC fees with mempool.space rates to convert them', async () => {
+    axios.get
+      .mockResolvedValueOnce({ data: mockStatsData })
+      .mockResolvedValueOnce({ data: mockFeesData })
+      .mockResolvedValueOnce({ data: mockOneMinuteBlockData })
+      .mockResolvedValueOnce({ data: mockBlockFeesData })
+      .mockResolvedValueOnce({ data: mockPrices });
+
+    const result = await fetchMempoolStats();
+
+    expect(axios.get).toHaveBeenLastCalledWith(
+      'https://mempool.space/api/v1/prices'
+    );
+
+    expect(result?.currency_rates).toEqual({
+      USD: 45000.5,
+      EUR: 41000,
+      JPY: 6500000,
+    });
+    expect(result?.mempool).toEqual({
+      count: 5000,
+      vsize: 2500000,
+      total_fee_btc: 0.5,
+    });
+    expect(result?.fees.high_priority).toEqual({
+      sats_per_vbyte: 20,
+      fee_btc: 0.0000002,
     });
   });
 
@@ -116,7 +137,7 @@ describe('fetchMempoolStats', () => {
       .mockResolvedValueOnce({ data: mockFeesData })
       .mockResolvedValueOnce({ data: mockOneMinuteBlockData })
       .mockResolvedValueOnce({ data: mockBlockFeesData })
-      .mockRejectedValueOnce(new Error('Currency API Error')); // USD rate fails
+      .mockRejectedValueOnce(new Error('Currency API Error'));
 
     const result = await fetchMempoolStats();
 
