@@ -5,7 +5,7 @@ use bitcoin::{
     Txid,
 };
 use num::ToPrimitive;
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::UNIX_EPOCH};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Instant, time::UNIX_EPOCH};
 
 use futures::lock::Mutex;
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -27,6 +27,13 @@ pub const MAX_CACHED_TEMPLATES: usize = 90;
 /// freed only once no remaining job_id references it, preventing use-after-eviction.
 /// At bead rate (150ms), 20 slots retain ~3s of history for in-flight submits.
 pub const GLOBAL_JOB_STORE_CAPACITY: usize = 20;
+
+/// Maximum number of simultaneous downstream miner connections.
+///
+/// New TCP connections are rejected with a log warning once this limit is reached.
+/// A warning is also emitted at 80% capacity so operators can plan ahead.
+/// Sized for realistic pool deployments; large proxy operators will need a higher value.
+pub const MAX_DOWNSTREAM_CONNECTIONS: usize = 10_000;
 
 use crate::{
     bead::Bead,
@@ -229,32 +236,38 @@ pub async fn ipc_template_consumer(
                 ..Default::default()
             };
 
-            let mut latest_template = latest_template_arc.lock().await;
-            latest_template.version = template.version;
-            latest_template.rules = template.rules.clone();
-            latest_template.vbavailable = template.vbavailable.clone();
-            latest_template.vbrequired = template.vbrequired;
-            latest_template.previousblockhash = template.previousblockhash.clone();
-            latest_template.transactions = template.transactions.clone();
-            latest_template.coinbaseaux = template.coinbaseaux.clone();
-            latest_template.coinbasevalue = template.coinbasevalue;
-            latest_template.longpollid = template.longpollid.clone();
-            latest_template.target = template.target.clone();
-            latest_template.mintime = template.mintime;
-            latest_template.mutable = template.mutable.clone();
-            latest_template.noncerange = template.noncerange.clone();
-            latest_template.sigoplimit = template.sigoplimit;
-            latest_template.sizelimit = template.sizelimit;
-            latest_template.weightlimit = template.weightlimit;
-            latest_template.curtime = template.curtime;
-            latest_template.bits = template.bits;
-            latest_template.height = template.height;
-            latest_template.default_witness_commitment =
-                template.default_witness_commitment.clone();
-            let mut latest_template_merkle_branch = latest_template_merkle_branch_arc.lock().await;
-            latest_template_merkle_branch.clear();
-            for branch in merkle_branch_coinbase.iter() {
-                latest_template_merkle_branch.push(branch.clone());
+            // One scope: the template and its merkle branch must be replaced atomically,
+            // or a miner connecting mid-update reads a new template with the stale branch.
+            {
+                let mut latest_template = latest_template_arc.lock().await;
+                latest_template.version = template.version;
+                latest_template.rules = template.rules.clone();
+                latest_template.vbavailable = template.vbavailable.clone();
+                latest_template.vbrequired = template.vbrequired;
+                latest_template.previousblockhash = template.previousblockhash.clone();
+                latest_template.transactions = template.transactions.clone();
+                latest_template.coinbaseaux = template.coinbaseaux.clone();
+                latest_template.coinbasevalue = template.coinbasevalue;
+                latest_template.longpollid = template.longpollid.clone();
+                latest_template.target = template.target.clone();
+                latest_template.mintime = template.mintime;
+                latest_template.mutable = template.mutable.clone();
+                latest_template.noncerange = template.noncerange.clone();
+                latest_template.sigoplimit = template.sigoplimit;
+                latest_template.sizelimit = template.sizelimit;
+                latest_template.weightlimit = template.weightlimit;
+                latest_template.curtime = template.curtime;
+                latest_template.bits = template.bits;
+                latest_template.height = template.height;
+                latest_template.default_witness_commitment =
+                    template.default_witness_commitment.clone();
+
+                let mut latest_template_merkle_branch =
+                    latest_template_merkle_branch_arc.lock().await;
+                latest_template_merkle_branch.clear();
+                for branch in merkle_branch_coinbase.iter() {
+                    latest_template_merkle_branch.push(branch.clone());
+                }
             }
             info!(
                 template_id = %template_id,
@@ -262,11 +275,14 @@ pub async fn ipc_template_consumer(
                 "New block template"
             );
 
+            let template_ready_at = Instant::now();
+
             let notification_sent_or_not = notifier_tx
                 .send(NotifyCmd::SendToAll {
-                    template: template,
+                    template,
                     merkle_branch_coinbase,
                     template_id: template_id.clone(),
+                    template_ready_at,
                 })
                 .await;
             match notification_sent_or_not {
