@@ -275,6 +275,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stratum_config = StratumServerConfig {
         audit_mode: args.audit,
         audit_miner_difficulty: args.miner_difficulty,
+        max_downstream_connections: args.max_downstream_connections,
         ..Default::default()
     };
     let (block_submission_tx, block_submission_rx) =
@@ -558,9 +559,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             let mut job = job;
                             job.clean_jobs = true;
 
+                            // Timestamp when the upstream job is ready to forward, so the
+                            // notifier can log per-miner delivery latency (same as the native
+                            // broadcast path).
+                            let ready_at = std::time::Instant::now();
                             if let Err(e) = notification_tx_for_upstream_jobs
                                 .send(NotifyCmd::SendUpstreamJob {
                                     job_notification: job,
+                                    ready_at,
                                 })
                                 .await
                             {
@@ -886,14 +892,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             keypair
         }
     };
-    // load beads from db (if present) and insert in braid here
-    // Initializing the peer manager (shared between swarm and RPC server)
-    // Using RwLock to allow concurrent reads (RPC server) while swarm handler can write
-    let peer_manager_arc = Arc::new(tokio::sync::RwLock::new(PeerManager::new(8)));
-    //For local testing uncomment this keypair peer since it running to process will
-    //result in same peerID leading to OutgoingConnectionError
+    // For local testing uncomment this keypair peer since it running to process will
+    // result in same peerID leading to OutgoingConnectionError
     // let keypair = identity::Keypair::generate_ed25519();
-    //creating a main topic subscribing to the current test topic
+    // load beads from db (if present) and insert in braid here
     let current_broadcast_topic: floodsub::Topic = floodsub::Topic::new(BRAIDPOOL_TOPIC);
 
     let swarm_builder = libp2p::SwarmBuilder::with_existing_identity(keypair)
@@ -1484,7 +1486,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                  }
                                              }
                                              //Sending all the beads requested in the hashes supplied during `GetData` request
-                                             swarm.behaviour_mut().respond_with_beads(channel, beads);
+                                             if swarm.behaviour_mut().respond_with_beads(channel, beads).is_err() {
+                                                 warn!(peer = %peer, "Bead sync response channel closed, disconnecting the peer");
+                                                 let _ = swarm.disconnect_peer_id(peer);
+                                             }
                                      }
                                      BeadRequest::GetTips => {
                                              let tips;
@@ -1498,7 +1503,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                      .map(|bead| braid_lock.compute_bead_hash(&bead))
                                                      .collect();
                                              }
-                                             swarm.behaviour_mut().respond_with_tips(channel, tips);
+                                             if swarm.behaviour_mut().respond_with_tips(channel, tips).is_err() {
+                                                 warn!(peer = %peer, "Tips response channel closed, disconnecting the peer");
+                                                 let _ = swarm.disconnect_peer_id(peer);
+                                             }
                                      }
                                      BeadRequest::GetGenesis => {
                                              let genesis;
@@ -1512,7 +1520,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                      .map(|bead| braid_lock.compute_bead_hash(&bead))
                                                      .collect();
                                              }
-                                             swarm.behaviour_mut().respond_with_genesis(channel, genesis);
+                                             if swarm.behaviour_mut().respond_with_genesis(channel, genesis).is_err() {
+                                                 warn!(peer = %peer, "Genesis response channel closed, disconnecting the peer");
+                                                 let _ = swarm.disconnect_peer_id(peer);
+                                             }
                                      }
                                      BeadRequest::GetAllBeads => {
 
@@ -1521,7 +1532,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             let braid_lock = braid.read().await;
                                             all_beads = braid_lock.beads.iter().cloned().collect();
                                         }
-                                        swarm.behaviour_mut().respond_with_beads(channel, all_beads);
+                                        if swarm.behaviour_mut().respond_with_beads(channel, all_beads).is_err() {
+                                            warn!(peer = %peer, "Bead sync response channel closed, disconnecting the peer");
+                                            let _ = swarm.disconnect_peer_id(peer);
+                                        }
                                 }
                                 BeadRequest::GetBeadsAfter(hashes) => {
                                         let braid_lock = braid.read().await;
@@ -1533,14 +1547,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             }
                                             //Sending the corresponding bead hashes requested by the new peer for IBD that will
                                             //be after the new peer's `Tips`.
-                                            swarm
+                                            if swarm
                                                 .behaviour_mut()
-                                                .respond_with_beadhashes(channel, computed_beads_hashes);
+                                                .respond_with_beadhashes(channel, computed_beads_hashes)
+                                                .is_err()
+                                            {
+                                                warn!(peer = %peer, "Bead hashes response channel closed, disconnecting the peer");
+                                                let _ = swarm.disconnect_peer_id(peer);
+                                            }
                                         } else {
-                                            swarm.behaviour_mut().respond_with_error(
-                                                channel,
-                                                BeadSyncError::BeadHashNotFound,
-                                            );
+                                            if swarm
+                                                .behaviour_mut()
+                                                .respond_with_error(channel, BeadSyncError::BeadHashNotFound)
+                                                .is_err()
+                                            {
+                                                warn!(peer = %peer, "Error response channel closed, disconnecting the peer");
+                                                let _ = swarm.disconnect_peer_id(peer);
+                                            }
                                         }
                                 }
                             }
