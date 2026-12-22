@@ -564,7 +564,7 @@ describe('MempoolLatencyStats', () => {
       expect(select).toHaveValue('USD');
       expect(screen.getByText('Total Fees (USD)')).toBeInTheDocument();
       expect(screen.getByText('$45,679.01')).toBeInTheDocument();
-      expect(screen.getByText('30 sats/vB | $4.5676')).toBeInTheDocument();
+      expect(screen.getByText('30 sats/vB | $4.5676/vB')).toBeInTheDocument();
     });
 
     test('converts every value when the currency changes', async () => {
@@ -573,17 +573,17 @@ describe('MempoolLatencyStats', () => {
       fireEvent.change(select, { target: { value: 'EUR' } });
       expect(screen.getByText('Total Fees (EUR)')).toBeInTheDocument();
       expect(screen.getByText('€42,592.59')).toBeInTheDocument();
-      expect(screen.getByText('25 sats/vB | €3.569')).toBeInTheDocument();
+      expect(screen.getByText('25 sats/vB | €3.569/vB')).toBeInTheDocument();
 
       fireEvent.change(select, { target: { value: 'JPY' } });
       expect(screen.getByText('Total Fees (JPY)')).toBeInTheDocument();
       expect(screen.getByText('¥4,938,272')).toBeInTheDocument();
-      expect(screen.getByText('30 sats/vB | ¥494')).toBeInTheDocument();
+      expect(screen.getByText('30 sats/vB | ¥494/vB')).toBeInTheDocument();
 
       fireEvent.change(select, { target: { value: 'BTC' } });
       expect(screen.getByText('1.23456789 BTC')).toBeInTheDocument();
       expect(
-        screen.getByText('10 sats/vB | 0.00004123 BTC')
+        screen.getByText('10 sats/vB | 0.00004123 BTC/vB')
       ).toBeInTheDocument();
     });
 
@@ -599,7 +599,7 @@ describe('MempoolLatencyStats', () => {
       await sendData(mockPartialData);
 
       expect(screen.getByText('Total Fees (USD)')).toBeInTheDocument();
-      expect(screen.getAllByText('-- sats/vB | --')).toHaveLength(5);
+      expect(screen.getAllByText('-- sats/vB | --/vB')).toHaveLength(5);
     });
   });
 

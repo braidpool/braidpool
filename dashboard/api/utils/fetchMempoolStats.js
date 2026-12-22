@@ -1,28 +1,8 @@
 import axios from 'axios';
 
 async function getBlockFeeCurrencyRates() {
-  try {
-    const [usdRes, eurRes, jpyRes] = await Promise.all([
-      axios.get(
-        `${process.env.BITCOIN_PRICE_URL}USD${process.env.BITCOIN_PRICE_URL_SUFFIX}`
-      ),
-      axios.get(
-        `${process.env.BITCOIN_PRICE_URL}EUR${process.env.BITCOIN_PRICE_URL_SUFFIX}`
-      ),
-      axios.get(
-        `${process.env.BITCOIN_PRICE_URL}JPY${process.env.BITCOIN_PRICE_URL_SUFFIX}`
-      ),
-    ]);
-
-    return {
-      USD: parseFloat(usdRes.data.data.amount),
-      EUR: parseFloat(eurRes.data.data.amount),
-      JPY: parseFloat(jpyRes.data.data.amount),
-    };
-  } catch (err) {
-    console.error('[getBlockFeeCurrencyRates] Failed:', err.message);
-    throw err;
-  }
+  const { data } = await axios.get(`${process.env.MEMPOOL_URL}/api/v1/prices`);
+  return { USD: data.USD, EUR: data.EUR, JPY: data.JPY };
 }
 
 export async function fetchMempoolStats() {

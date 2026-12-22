@@ -127,7 +127,7 @@ const MempoolLatencyStats = () => {
       fee?.fee_btc,
       currency,
       mempoolData.currency_rates
-    )}`;
+    )}/vB`;
   const feeEstimates: [string, Fee | undefined][] = [
     ['High Priority', fees.high_priority],
     ['Medium Priority', fees.medium_priority],
