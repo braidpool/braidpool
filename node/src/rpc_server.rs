@@ -329,6 +329,18 @@ impl RpcServer for RpcServerImpl {
         let bead: Bead = serde_json::from_str(&bead_data).map_err(|e| {
             ErrorObjectOwned::owned(1, format!("Invalid bead data: {}", e), None::<()>)
         })?;
+        let network = self.braid_arc.read().await.network;
+        if let Err(error) = crate::bead::validate::validate_bead(&bead, network) {
+            warn!(
+                error = %error,
+                "Dropping addbead request that failed validation"
+            );
+            return Err(ErrorObjectOwned::owned(
+                4,
+                format!("Invalid bead: {error}"),
+                None::<()>,
+            ));
+        }
         let mut braid_data = self.braid_arc.write().await;
         let bead_hash = braid_data.compute_bead_hash(&bead);
         info!(
@@ -1224,6 +1236,53 @@ fn test_db_tx() -> mpsc::Sender<BraidpoolDBTypes> {
         mpsc::channel::<BraidpoolDBTypes>(crate::db::db_handlers::DB_CHANNEL_CAPACITY);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     tx
+}
+
+#[cfg(test)]
+async fn submit_addbead(
+    genesis: crate::bead::Bead,
+    child: &crate::bead::Bead,
+) -> (Result<String, jsonrpsee::core::ClientError>, u64) {
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![genesis],
+        PoolNetwork::Cpunet,
+    )));
+    let (proxy_tx, _) = mpsc::unbounded_channel();
+    let (server_addr, _) = run_rpc_server(
+        Arc::clone(&braid),
+        "127.0.0.1:0",
+        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
+        Arc::new(Mutex::new(stratum::BlockTemplate::default())),
+        proxy_tx,
+        None,
+        test_db_tx(),
+    )
+    .await
+    .unwrap();
+    let client: HttpClient = HttpClient::builder()
+        .build(format!("http://{server_addr}"))
+        .unwrap();
+    let bead_json = serde_json::to_string(child).expect("bead serializes");
+    let mut params = ArrayParams::new();
+    params.insert(bead_json).unwrap();
+    let response = client.request("addbead", params).await;
+    let count: u64 = client
+        .request("getbeadcount", ArrayParams::new())
+        .await
+        .expect("bead count");
+    (response, count)
+}
+
+#[cfg(test)]
+fn assert_addbead_rejected(response: Result<String, jsonrpsee::core::ClientError>, count: u64) {
+    let error = response.expect_err("invalid bead must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("Invalid bead"),
+        "unexpected addbead error: {message}"
+    );
+    assert_eq!(count, 1, "rejected bead must not be added");
 }
 #[tokio::test]
 pub async fn test_extend_rpc() {
@@ -2589,4 +2648,40 @@ pub async fn test_subscribe_bead_rpc() {
             panic!("Notification not received !");
         }
     }
+}
+
+#[tokio::test]
+async fn test_addbead_rejects_bead_without_proof_of_work() {
+    let genesis = create_test_bead(1, None);
+    let parent = compute_block_hash(&genesis.block_header, PoolNetwork::Cpunet);
+    let mut child = create_test_bead(2, Some(parent));
+    child.block_header.bits = bitcoin::CompactTarget::from_consensus(0x03000001);
+    let (response, count) = submit_addbead(genesis, &child).await;
+    assert_addbead_rejected(response, count);
+}
+
+#[tokio::test]
+async fn test_addbead_rejects_duplicate_parents() {
+    let genesis = create_test_bead(1, None);
+    let parent = compute_block_hash(&genesis.block_header, PoolNetwork::Cpunet);
+    let mut child = create_test_bead(2, Some(parent));
+    let timestamp = child.committed_metadata.parent_bead_timestamps.0[0];
+    child.committed_metadata.parents.push(parent);
+    child
+        .committed_metadata
+        .parent_bead_timestamps
+        .0
+        .push(timestamp);
+    let (response, count) = submit_addbead(genesis, &child).await;
+    assert_addbead_rejected(response, count);
+}
+
+#[tokio::test]
+async fn test_addbead_rejects_parent_timestamp_count_mismatch() {
+    let genesis = create_test_bead(1, None);
+    let parent = compute_block_hash(&genesis.block_header, PoolNetwork::Cpunet);
+    let mut child = create_test_bead(2, Some(parent));
+    child.committed_metadata.parent_bead_timestamps.0.clear();
+    let (response, count) = submit_addbead(genesis, &child).await;
+    assert_addbead_rejected(response, count);
 }
