@@ -22,11 +22,10 @@ pub const FETCH_BEAD_BATCH_SIZE: u32 = 50;
 pub const DB_INSERT_RETRIES: u32 = 3;
 //Bulk insertion sub-queries
 const BULK_INSERT_BEADS: &str =
-    "INSERT INTO bead (id, hash, nVersion, hashPrevBlock, hashMerkleRoot, nTime, 
+    "INSERT INTO bead (hash, nVersion, hashPrevBlock, hashMerkleRoot, nTime, 
         nBits, nNonce, payout_address, start_timestamp, comm_pub_key, min_target, 
         weak_target, miner_ip, extranonce1, extranonce2, broadcast_timestamp, signature) 
     SELECT 
-        json_extract(value, '$.id'), 
         unhex(json_extract(value, '$.hash')), 
         json_extract(value, '$.nVersion'), 
         unhex(json_extract(value, '$.hashPrevBlock')), 
@@ -46,17 +45,21 @@ const BULK_INSERT_BEADS: &str =
         unhex(json_extract(value, '$.signature')) 
     FROM json_each(?);";
 //Separating into sub-queries
+// SQLite assigns Bead.id; the queries below find the database ids by bead hash.
 const BULK_INSERT_TRANSACTIONS: &str = "INSERT INTO Transactions (bead_id, txid) 
-    SELECT json_extract(value, '$.bead_id'), unhex(json_extract(value, '$.txid')) 
+    SELECT (SELECT id FROM Bead WHERE hash = unhex(json_extract(value, '$.bead_hash'))),
+        unhex(json_extract(value, '$.txid')) 
     FROM json_each(?);";
 
 const BULK_INSERT_RELATIVES: &str = "INSERT INTO Relatives (child, parent) 
-    SELECT json_extract(value, '$.child'), json_extract(value, '$.parent') 
+    SELECT (SELECT id FROM Bead WHERE hash = unhex(json_extract(value, '$.child_hash'))),
+        (SELECT id FROM Bead WHERE hash = unhex(json_extract(value, '$.parent_hash'))) 
     FROM json_each(?);";
 
 const BULK_INSERT_PARENT_TIMESTAMPS: &str =
     "INSERT INTO ParentTimestamps (parent, child, timestamp) 
-    SELECT json_extract(value, '$.parent'), json_extract(value, '$.child'), 
+    SELECT (SELECT id FROM Bead WHERE hash = unhex(json_extract(value, '$.parent_hash'))),
+        (SELECT id FROM Bead WHERE hash = unhex(json_extract(value, '$.child_hash'))), 
         json_extract(value, '$.timestamp') 
     FROM json_each(?);";
 #[derive(Debug)]
@@ -148,29 +151,33 @@ impl DBHandler {
     /// bead.
     fn prepare_bead_tuple_values(
         data: &BeadInsertData,
+        bead_hash_hex: &str,
     ) -> (
         Vec<serde_json::Value>,
         Vec<serde_json::Value>,
         Vec<serde_json::Value>,
     ) {
-        let bead_id = data.bead_id as u64;
         let mut relatives_values = Vec::with_capacity(data.parent_refs.len());
         let mut parent_ts_values = Vec::with_capacity(data.parent_refs.len());
-        for (parent_id, parent_timestamp) in &data.parent_refs {
-            relatives_values.push(json!({ "parent": *parent_id, "child": bead_id }));
+        for (parent_hash, parent_timestamp) in &data.parent_refs {
+            let parent_hash_hex = hex::encode(parent_hash.to_byte_array());
+            relatives_values.push(json!({
+                "parent_hash": parent_hash_hex,
+                "child_hash": bead_hash_hex,
+            }));
             parent_ts_values.push(json!({
-                "child": bead_id,
-                "parent": *parent_id,
+                "child_hash": bead_hash_hex,
+                "parent_hash": parent_hash_hex,
                 "timestamp": *parent_timestamp,
             }));
-            debug!("Parent found with id - {:?}", parent_id);
+            debug!("Parent found with hash - {:?}", parent_hash);
         }
         let mut txs_values =
             Vec::with_capacity(data.bead.committed_metadata.transaction_ids.0.len());
         for tx in &data.bead.committed_metadata.transaction_ids.0 {
             txs_values.push(json!({
                 "txid": hex::encode(tx.to_byte_array()),
-                "bead_id": bead_id,
+                "bead_hash": bead_hash_hex,
             }));
         }
         (txs_values, relatives_values, parent_ts_values)
@@ -190,15 +197,12 @@ impl DBHandler {
         for data in chunk {
             // For each chunk constructing the query placeholders
             let bead = &data.bead;
-            let bead_id = data.bead_id;
+            let bead_hash_hex =
+                hex::encode(compute_block_hash(&bead.block_header, self.network).to_byte_array());
 
-            let (txs, relatives, parent_ts) = Self::prepare_bead_tuple_values(data);
-            let block_hash_bytes = compute_block_hash(&bead.block_header, self.network)
-                .to_byte_array()
-                .to_vec();
+            let (txs, relatives, parent_ts) = Self::prepare_bead_tuple_values(data, &bead_hash_hex);
             all_bead_data.push(json!({
-                "id": bead_id as i64,
-                "hash": hex::encode(block_hash_bytes),
+                "hash": bead_hash_hex,
                 "nVersion": bead.block_header.version.to_consensus() as u32,
                 "hashPrevBlock": hex::encode(bead.block_header.prev_blockhash.to_byte_array()),
                 "hashMerkleRoot": hex::encode(bead.block_header.merkle_root.to_byte_array()),
@@ -450,7 +454,7 @@ pub async fn fetch_beads_in_batch(
 
     let batch_size = batch_size.max(1) as i64;
     let mut all_beads: Vec<Bead> = Vec::new();
-    // Bead ids are 0-indexed, so the cursor starts below the smallest possible.
+    // Bead ids are not contiguous; rows are read in id order, which is insert order.
     let mut last_id: i64 = -1;
 
     loop {
@@ -950,8 +954,7 @@ pub mod test {
             .iter()
             .map(|b| b.committed_metadata.transaction_ids.0.len())
             .sum();
-        // Relatives and ParentTimestamps are both produced from `resolve_parents`,
-        // so they share the same expected cardinality.
+        // Relatives and ParentTimestamps both get one row per parent.
         let expected_relatives: usize = current_file_braid
             .beads
             .iter()
@@ -1032,8 +1035,17 @@ pub mod test {
                 .unwrap();
         // Version 0xE0000000 is negative as i32; the beads after it must still be saved.
         let top_bit_version = BlockVersion::from_consensus(0xE000_0000u32 as i32);
+        let old_hash = compute_block_hash(&beads[1].bead.block_header, network);
         beads[1].bead.block_header.version = top_bit_version;
         let top_bit_hash = compute_block_hash(&beads[1].bead.block_header, network);
+        // Parents are linked by hash, so the children must point at the new hash.
+        for data in beads.iter_mut() {
+            for (parent_hash, _) in data.parent_refs.iter_mut() {
+                if *parent_hash == old_hash {
+                    *parent_hash = top_bit_hash;
+                }
+            }
+        }
         let expected_beads = beads.len();
 
         handler
@@ -1062,5 +1074,105 @@ pub mod test {
             .find(|b| compute_block_hash(&b.block_header, network) == top_bit_hash)
             .expect("top-bit version bead missing after reload");
         assert_eq!(reloaded_bead.block_header.version, top_bit_version);
+    }
+
+    fn chained_bead(nonce: u32, parents: &[&Bead], network: PoolNetwork) -> Bead {
+        let mut bead = Bead::default();
+        bead.block_header.nonce = nonce;
+        bead.block_header.time = 1_700_000_000 + nonce;
+        bead.committed_metadata.start_timestamp =
+            Time::from_consensus(1_700_000_000 + nonce).unwrap();
+        for parent in parents {
+            bead.committed_metadata
+                .parents
+                .push(compute_block_hash(&parent.block_header, network));
+            bead.committed_metadata
+                .parent_bead_timestamps
+                .0
+                .push(parent.committed_metadata.start_timestamp);
+        }
+        bead
+    }
+
+    async fn start_node(
+        datadir: &Path,
+        network: PoolNetwork,
+    ) -> (
+        braid::Braid,
+        Sender<BraidpoolDBTypes>,
+        tokio::task::JoinHandle<()>,
+        Pool<Sqlite>,
+    ) {
+        let (mut handler, db_tx) = DBHandler::new(datadir, network).await.unwrap();
+        let pool = handler.db_connection_pool.clone();
+        let mut braid = braid::Braid::new(vec![], network);
+        for bead in fetch_beads_in_batch(&pool, FETCH_BEAD_BATCH_SIZE)
+            .await
+            .unwrap()
+        {
+            braid.extend(&bead);
+        }
+        let handler_task = tokio::spawn(async move { handler.insert_query_handler().await });
+        (braid, db_tx, handler_task, pool)
+    }
+
+    async fn stop_node(
+        db_tx: Sender<BraidpoolDBTypes>,
+        handler_task: tokio::task::JoinHandle<()>,
+        pool: Pool<Sqlite>,
+    ) {
+        drop(db_tx);
+        handler_task.await.unwrap();
+        pool.close().await;
+    }
+
+    async fn add_bead(braid: &mut braid::Braid, bead: &Bead, db_tx: &Sender<BraidpoolDBTypes>) {
+        match braid.extend(bead) {
+            braid::AddBeadStatus::BeadAdded { promoted_orphans } => {
+                crate::db::persist_added_bead(braid, bead, promoted_orphans.iter(), db_tx)
+                    .await
+                    .unwrap()
+            }
+            status => panic!("bead not added: {:?}", status),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_insert_then_restart_keeps_parents() {
+        let network = PoolNetwork::Cpunet;
+        let datadir = std::env::temp_dir().join(format!("braidpool-db-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&datadir);
+
+        let (mut braid, db_tx, handler_task, pool) = start_node(&datadir, network).await;
+        let genesis = chained_bead(1, &[], network);
+        add_bead(&mut braid, &genesis, &db_tx).await;
+        // A txid listed twice breaks UNIQUE (bead_id, txid), so this insert fails.
+        let mut rejected = chained_bead(2, &[&genesis], network);
+        let txid = Txid::from_byte_array([7u8; 32]);
+        rejected.committed_metadata.transaction_ids.0 = vec![txid, txid];
+        add_bead(&mut braid, &rejected, &db_tx).await;
+        let sibling = chained_bead(3, &[&genesis], network);
+        add_bead(&mut braid, &sibling, &db_tx).await;
+        let x = chained_bead(4, &[&sibling], network);
+        add_bead(&mut braid, &x, &db_tx).await;
+        stop_node(db_tx, handler_task, pool).await;
+
+        let (mut braid, db_tx, handler_task, pool) = start_node(&datadir, network).await;
+        assert_eq!(braid.beads.len(), 3);
+        let y = chained_bead(5, &[&x], network);
+        add_bead(&mut braid, &y, &db_tx).await;
+        let z = chained_bead(6, &[&y], network);
+        add_bead(&mut braid, &z, &db_tx).await;
+        stop_node(db_tx, handler_task, pool).await;
+
+        let (braid, db_tx, handler_task, pool) = start_node(&datadir, network).await;
+        let y_hash = compute_block_hash(&y.block_header, network);
+        let z_hash = compute_block_hash(&z.block_header, network);
+        assert_eq!(braid.beads.len(), 5);
+        assert!(braid.bead_index_mapping.contains_key(&y_hash));
+        let reloaded_z = &braid.beads[braid.bead_index_mapping[&z_hash]];
+        assert_eq!(reloaded_z.committed_metadata.parents, vec![y_hash]);
+        stop_node(db_tx, handler_task, pool).await;
+        let _ = std::fs::remove_dir_all(&datadir);
     }
 }
