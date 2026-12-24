@@ -32,6 +32,7 @@ pub struct Braid {
     pub beads: Vec<Bead>,
     pub tips: HashSet<usize>,
     pub cohorts: Vec<Cohort>,
+    pub cohort_map: HashMap<usize, usize>,
     pub cohort_tips: Vec<HashSet<usize>>,
     pub orphan_beads: Vec<Bead>,
     pub genesis_beads: HashSet<usize>,
@@ -59,6 +60,7 @@ impl Braid {
         Braid {
             beads,
             tips: bead_indices.clone(),
+            cohort_map: bead_indices.iter().map(|&idx| (idx, 0)).collect(),
             cohorts: genesis_cohort,
             cohort_tips: vec![HashSet::from(bead_indices.clone())],
             orphan_beads: Vec::new(),
@@ -77,6 +79,7 @@ impl Braid {
         self.beads.clear();
         self.tips.clear();
         self.cohorts.clear();
+        self.cohort_map.clear();
         self.cohort_tips.clear();
         self.orphan_beads.clear();
         self.genesis_beads.clear();
@@ -91,7 +94,7 @@ impl Braid {
         // If the braid is empty and bead has no parents, treat as genesis bead
         if self.beads.is_empty() && bead.committed_metadata.parents.is_empty() {
             tracing::debug!(
-                " Genesis BeadHash - {:?}",
+                "Genesis beadhash - {:?}",
                 compute_block_hash(&bead.block_header, self.network)
             );
             *self = Braid::new(vec![bead.clone()], self.network);
@@ -120,11 +123,7 @@ impl Braid {
         }
         // Already seen this bead
         let bead_hash = self.compute_bead_hash(bead);
-        if self
-            .beads
-            .iter()
-            .any(|b| self.compute_bead_hash(b) == bead_hash)
-        {
+        if self.bead_index_mapping.contains_key(&bead_hash) {
             return AddBeadStatus::DagAlreadyContainsBead;
         }
 
@@ -194,6 +193,10 @@ impl Braid {
         // Construct a sub-braid from dangling and compute any new cohorts
         // Here, we just create a new cohort with dangling beads
         if !dangling.is_empty() {
+            let new_cohort_index = self.cohorts.len();
+            for &idx in &dangling {
+                self.cohort_map.insert(idx, new_cohort_index);
+            }
             self.cohorts.push(Cohort(dangling));
             self.cohort_tips.push(self.tips.clone());
         }
@@ -303,18 +306,14 @@ impl Braid {
             }
         }
     }
-    /// utility function for GetBeadsAfter request
-    ///
-    /// Beads are returned with parents before children. The IBD code in `main.rs`
-    /// stops reading the reply at the last tip, so it relies on this order.
-    pub fn get_beads_after(&self, old_tips: Vec<BeadHash>) -> Option<Vec<Bead>> {
+    pub fn get_beads_after(&self, old_tips: Vec<BeadHash>, limit: usize) -> Option<Vec<Bead>> {
         let old_tips: HashSet<BeadHash> = old_tips.into_iter().collect();
         tracing::warn!(
             old_tips=?old_tips,"Tips received from the peer for which beads are requested for during IBD"
         );
         //In case no tips are present i.e. the new braid-node has been initialized
         if old_tips.len() == 0 {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
         let mut response_beads = Vec::new();
         let mut smallest_index = usize::MAX;
@@ -328,39 +327,34 @@ impl Braid {
         }
         //If somehow no bead matched that can be due to possible latency/fork so send all the beads instead as fallback
         if smallest_index == usize::MAX {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
 
         tracing::debug!(
             smallest_index=?smallest_index,"Smallest possible index from all the tips",
 
         );
-        // just iterating over the vector of cohorts for now, this needs to be changed to use a more efficient retrieval of cohort index given bead hash
-        let mut smallest_cohort_index = usize::MAX;
-        for (idx, cohort) in self.cohorts.iter().enumerate() {
-            if cohort.0.contains(&smallest_index) {
-                //Finding the cohort for which the smallest index is a part of
-                smallest_cohort_index = idx;
-                break;
-            }
-        }
-        if smallest_cohort_index == usize::MAX {
-            return Some(self.beads.clone());
-        }
+        let mut smallest_cohort_index = match self.cohort_map.get(&smallest_index) {
+            Some(&idx) => idx,
+            None => return Some(self.beads.iter().take(limit).cloned().collect()),
+        };
         tracing::debug!(
             smallest_index=?smallest_index,"Smallest possible cohort index for which the given smallest index is a part of",
         );
-        while smallest_cohort_index < self.cohorts.len() {
+        'cohort_walk: while smallest_cohort_index < self.cohorts.len() {
             let cohort = &self.cohorts[smallest_cohort_index];
-            // A cohort is a HashSet, so its iteration order is random. `extend` only
-            // adds a bead after all its parents, so sorting by index puts parents first.
-            let mut bead_indices: Vec<usize> = cohort.0.iter().copied().collect();
-            bead_indices.sort_unstable();
-            for bead_index in bead_indices {
+            // HashSet iteration order is non-deterministic; sort by bead-index so
+            // the wire response is reproducible across runs and peers.
+            let mut sorted_indices: Vec<usize> = cohort.0.iter().copied().collect();
+            sorted_indices.sort();
+            for bead_index in sorted_indices {
                 let curr_bead = self.beads[bead_index].clone();
                 //Not including the beads that are already present in old_tips
                 if !old_tips.contains(&self.compute_bead_hash(&curr_bead)) {
                     response_beads.push(curr_bead);
+                    if response_beads.len() >= limit {
+                        break 'cohort_walk;
+                    }
                 } else {
                     tracing::debug!("This bead is already present in old tips thus skipping");
                 }
