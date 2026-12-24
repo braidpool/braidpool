@@ -32,6 +32,7 @@ pub struct Braid {
     pub beads: Vec<Bead>,
     pub tips: HashSet<usize>,
     pub cohorts: Vec<Cohort>,
+    pub cohort_map: HashMap<usize, usize>,
     pub cohort_tips: Vec<HashSet<usize>>,
     pub orphan_beads: Vec<Bead>,
     pub genesis_beads: HashSet<usize>,
@@ -59,6 +60,7 @@ impl Braid {
         Braid {
             beads,
             tips: bead_indices.clone(),
+            cohort_map: bead_indices.iter().map(|&idx| (idx, 0)).collect(),
             cohorts: genesis_cohort,
             cohort_tips: vec![HashSet::from(bead_indices.clone())],
             orphan_beads: Vec::new(),
@@ -77,6 +79,7 @@ impl Braid {
         self.beads.clear();
         self.tips.clear();
         self.cohorts.clear();
+        self.cohort_map.clear();
         self.cohort_tips.clear();
         self.orphan_beads.clear();
         self.genesis_beads.clear();
@@ -190,6 +193,10 @@ impl Braid {
         // Construct a sub-braid from dangling and compute any new cohorts
         // Here, we just create a new cohort with dangling beads
         if !dangling.is_empty() {
+            let new_cohort_index = self.cohorts.len();
+            for &idx in &dangling {
+                self.cohort_map.insert(idx, new_cohort_index);
+            }
             self.cohorts.push(Cohort(dangling));
             self.cohort_tips.push(self.tips.clone());
         }
@@ -327,18 +334,10 @@ impl Braid {
             smallest_index=?smallest_index,"Smallest possible index from all the tips",
 
         );
-        // just iterating over the vector of cohorts for now, this needs to be changed to use a more efficient retrieval of cohort index given bead hash
-        let mut smallest_cohort_index = usize::MAX;
-        for (idx, cohort) in self.cohorts.iter().enumerate() {
-            if cohort.0.contains(&smallest_index) {
-                //Finding the cohort for which the smallest index is a part of
-                smallest_cohort_index = idx;
-                break;
-            }
-        }
-        if smallest_cohort_index == usize::MAX {
-            return Some(self.beads.iter().take(limit).cloned().collect());
-        }
+        let mut smallest_cohort_index = match self.cohort_map.get(&smallest_index) {
+            Some(&idx) => idx,
+            None => return Some(self.beads.iter().take(limit).cloned().collect()),
+        };
         tracing::debug!(
             smallest_index=?smallest_index,"Smallest possible cohort index for which the given smallest index is a part of",
         );

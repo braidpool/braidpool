@@ -35,6 +35,7 @@ pub fn test_extend_functionality() {
         tips: HashSet::from([0]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([(
             compute_block_hash(&test_bead_0.block_header, PoolNetwork::Cpunet),
@@ -294,6 +295,7 @@ pub fn test_orphan_beads_functinality() {
         tips: HashSet::from([0]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([(
             compute_block_hash(&test_bead_0.block_header, PoolNetwork::Cpunet),
@@ -389,6 +391,7 @@ pub fn test_genesis1() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -452,6 +455,7 @@ pub fn test_genesis2() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -523,6 +527,7 @@ pub fn test_genesis3() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -636,6 +641,7 @@ pub fn test_tips1() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -714,6 +720,7 @@ pub fn test_tips2() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -838,6 +845,7 @@ pub fn test_tips3() {
         tips: HashSet::from([3, 4, 5]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -972,6 +980,7 @@ pub fn test_reverse() {
         tips: HashSet::from([3, 4, 5]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -1111,6 +1120,7 @@ pub fn test_cohorts_parents_1() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -1277,6 +1287,7 @@ pub fn test_highest_work_path_1() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -1372,6 +1383,7 @@ pub fn test_diamond_path_highest_work() {
         tips: HashSet::from([3]),
         orphan_beads: Vec::new(),
         cohorts: vec![Cohort(HashSet::from([0]))],
+        cohort_map: HashMap::from([(0, 0)]),
         cohort_tips: vec![HashSet::from([0])],
         bead_index_mapping: std::collections::HashMap::from([
             (
@@ -1762,6 +1774,7 @@ fn test_extend_function() {
             beads: genesis_beads,
             tips: genesis_set.clone(),
             cohorts: vec![Cohort(genesis_set.clone())],
+            cohort_map: genesis_set.iter().map(|&i| (i, 0)).collect(),
             cohort_tips: vec![genesis_set.clone()],
             orphan_beads: Vec::new(),
             genesis_beads: genesis_set,
@@ -1857,6 +1870,7 @@ fn test_get_beads_after() {
         beads: vec![beads[0].clone()],
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
+        cohort_map: genesis_set.iter().map(|&i| (i, 0)).collect(),
         cohort_tips: vec![genesis_set.clone()],
         orphan_beads: Vec::new(),
         genesis_beads: genesis_set,
@@ -1982,6 +1996,7 @@ fn test_get_beads_after_diamond_structure() {
         beads: vec![beads[0].clone()],
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
+        cohort_map: genesis_set.iter().map(|&i| (i, 0)).collect(),
         cohort_tips: vec![genesis_set.clone()],
         orphan_beads: Vec::new(),
         genesis_beads: genesis_set,
@@ -2098,6 +2113,7 @@ fn test_get_beads_after_complex_braid() {
         beads: vec![beads[0].clone()],
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
+        cohort_map: genesis_set.iter().map(|&i| (i, 0)).collect(),
         cohort_tips: vec![genesis_set.clone()],
         orphan_beads: Vec::new(),
         genesis_beads: genesis_set,
@@ -2109,6 +2125,15 @@ fn test_get_beads_after_complex_braid() {
     for i in 1..8 {
         test_braid.extend(&beads[i]);
     }
+
+    // cohort_map must match the cohorts exactly after extend's truncate/merge.
+    let expected: HashMap<usize, usize> = test_braid
+        .cohorts
+        .iter()
+        .enumerate()
+        .flat_map(|(c, cohort)| cohort.0.iter().map(move |&b| (b, c)))
+        .collect();
+    assert_eq!(test_braid.cohort_map, expected);
 
     // Test 1: Get beads after genesis (should return all other beads)
     let genesis_hash = compute_block_hash(&beads[0].block_header, PoolNetwork::Cpunet);
@@ -2195,6 +2220,7 @@ fn test_get_beads_after_edge_cases() {
         beads: vec![beads[0].clone()],
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
+        cohort_map: genesis_set.iter().map(|&i| (i, 0)).collect(),
         cohort_tips: vec![genesis_set.clone()],
         orphan_beads: Vec::new(),
         genesis_beads: genesis_set,
@@ -2303,6 +2329,7 @@ fn test_get_beads_after_multiple_tips() {
         beads: vec![beads[0].clone()],
         tips: genesis_set.clone(),
         cohorts: vec![Cohort(genesis_set.clone())],
+        cohort_map: genesis_set.iter().map(|&i| (i, 0)).collect(),
         cohort_tips: vec![genesis_set.clone()],
         orphan_beads: Vec::new(),
         genesis_beads: genesis_set,

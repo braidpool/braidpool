@@ -18,6 +18,8 @@ pub const IBD_BATCH_SIZE: usize = 500;
 /// Maximum number of bead hashes a single `GetBeadsAfter` page may contain.
 /// A larger response is treated as a protocol violation.
 pub const IBD_HASH_PAGE_MAX: usize = 5_000;
+/// Consecutive stalled pages as a penalty threshold .
+pub const IBD_STALL_PENALTY_THRESHOLD: u64 = 2;
 
 /// Where IBD currently is. Single-peer: at most one active sync target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,10 @@ pub enum SyncAction {
     DisconnectPeer {
         peer: PeerId,
     },
+    /// Lower `peer`'s score in the `PeerManager` for misbehaving during IBD.
+    PenalizePeer {
+        peer: PeerId,
+    },
     /// Wait `after`, then the adapter selects a peer and re-issues [`SyncEvent::Start`].
     ScheduleRetry {
         after: Duration,
@@ -165,6 +171,9 @@ pub struct SyncEngine {
     empty_peers: HashSet<PeerId>,
     /// Peers that answered `GetTips` with syncing not compeleted this round.
     syncing_peers: HashSet<PeerId>,
+    /// Consecutive stalled pages per peer, reset once the peer delivers beads.
+    /// Kept across retry rounds so a peer that keeps stalling is penalized.
+    stalls: HashMap<PeerId, u64>,
     /// Consecutive selection rounds that ended with no eligible peer and drives
     /// the backoff when exclusions are expired.
     no_peer_rounds: u64,
@@ -182,6 +191,7 @@ impl SyncEngine {
             retries: HashMap::new(),
             empty_peers: HashSet::new(),
             syncing_peers: HashSet::new(),
+            stalls: HashMap::new(),
             no_peer_rounds: 0,
             retry,
             network,
@@ -476,6 +486,7 @@ impl SyncEngine {
         let (offset, queue_len) = (active.offset, active.queue.len());
         if added > 0 {
             self.retries.remove(&peer);
+            self.stalls.remove(&peer);
         }
         info!(
             peer = %peer,
@@ -520,10 +531,8 @@ impl SyncEngine {
         };
         if active.page_full {
             if active.page_added == 0 {
-                // Our tips did not move, so the next request would fetch this
-                // identical page again, forever.
-                warn!(peer = %peer, "Full IBD page added no beads,treating as failed attempt");
-                return self.on_failure(peer);
+                warn!(peer = %peer, "Full IBD page added no beads, treating as failed attempt");
+                return self.on_stall(peer);
             }
             info!(peer = %peer, "IBD page complete, requesting next page");
             active.queue.clear();
@@ -536,7 +545,7 @@ impl SyncEngine {
         }
         if !tips_present {
             warn!(peer = %peer, "IBD page exhausted and tips are not found.");
-            return self.on_failure(peer);
+            return self.on_stall(peer);
         }
         info!(peer = %peer, "\u{1F389} IBD completed successfully");
         self.complete()
@@ -567,6 +576,21 @@ impl SyncEngine {
         vec![SyncAction::ScheduleRetry { after }]
     }
 
+    /// Repeated stalls from the same peer are also penalized.
+    fn on_stall(&mut self, peer: PeerId) -> Vec<SyncAction> {
+        let stalls = {
+            let entry = self.stalls.entry(peer).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let mut actions = self.on_failure(peer);
+        if stalls >= IBD_STALL_PENALTY_THRESHOLD {
+            warn!(peer = %peer, stalls, "Peer keeps serving stalled IBD pages; penalizing");
+            actions.insert(0, SyncAction::PenalizePeer { peer });
+        }
+        actions
+    }
+
     /// Transition to `Complete`, clearing per-peer state and the retry counters
     /// so a future IBD starts fresh.
     fn complete(&mut self) -> Vec<SyncAction> {
@@ -574,17 +598,18 @@ impl SyncEngine {
         self.retries.clear();
         self.empty_peers.clear();
         self.syncing_peers.clear();
+        self.stalls.clear();
         self.no_peer_rounds = 0;
         self.state = SyncState::Complete;
         vec![SyncAction::MarkComplete]
     }
 
-    /// Drop the misbehaving sync peer and schedule a retry against another.
     fn drop_peer(&mut self, peer: PeerId) -> Vec<SyncAction> {
         self.retries.insert(peer, self.retry.max_retries());
         self.active = None;
         self.state = SyncState::Idle;
         vec![
+            SyncAction::PenalizePeer { peer },
             SyncAction::DisconnectPeer { peer },
             SyncAction::ScheduleRetry {
                 after: self.retry.delay(0),

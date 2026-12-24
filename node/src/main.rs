@@ -1560,14 +1560,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     }
                                     info!(bead_count = added, "IBD beads persisted");
                                 }
-                                if added > 0 || invalid > 0 {
-                                    let mut peer_manager = peer_manager_arc.write().await;
-                                    for _ in 0..invalid {
-                                        peer_manager.penalize_for_invalid_bead(&peer);
-                                    }
-                                    if added > 0 {
-                                        peer_manager.update_score(&peer, added as f64);
-                                    }
+                                if added > 0 {
+                                    peer_manager_arc
+                                        .write()
+                                        .await
+                                        .update_score(&peer, added as f64);
                                 }
                                 pending.push_back(SyncEvent::BatchApplied {
                                     peer,
@@ -1575,6 +1572,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     invalid,
                                     tips_present,
                                 });
+                            }
+                            SyncAction::PenalizePeer { peer } => {
+                                peer_manager_arc
+                                    .write()
+                                    .await
+                                    .penalize_for_invalid_bead(&peer);
                             }
                             SyncAction::DisconnectPeer { peer } => {
                                 ibd_inflight = None;
