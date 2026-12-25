@@ -737,6 +737,12 @@ impl AuditDAG {
                         "Parents not yet received, treating as orphan"
                     );
                 }
+                AddBeadStatus::OrphanAlreadyParked => {
+                    debug!(
+                        composite_hash = %composite_hash,
+                        "Bead already parked as an orphan"
+                    );
+                }
             }
         }
         self.records.insert(share_id.clone(), record);
