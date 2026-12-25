@@ -32,7 +32,7 @@ pub(crate) type Relatives = HashSet<BeadHash>;
 use std::{
     collections::HashSet,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     str::FromStr,
@@ -129,6 +129,21 @@ pub fn resolve_datadir(datadir: &Path) -> std::io::Result<PathBuf> {
     }
 
     Ok(datadir_path)
+}
+
+/// Writes a new keystore file that only its owner can read.
+///
+/// The mode is set when the file is created, so the key is never on disk with
+/// the default permissions. Fails if the file already exists.
+pub fn create_keystore(path: &Path, key: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o400);
+    }
+    options.open(path)?.write_all(key)
 }
 
 // Helper function to create test beads
@@ -235,6 +250,34 @@ mod tests {
         assert!(file_path.is_file());
 
         let _ = fs::remove_file(&file_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_keystore_is_readable_only_by_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = unique_temp_test_path("test_keystore");
+
+        create_keystore(&path, b"key").expect("Keystore creation failed.");
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+        assert_eq!(fs::read(&path).unwrap(), b"key");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn create_keystore_does_not_overwrite_existing_file() {
+        let path = unique_temp_test_path("test_keystore_existing");
+        fs::write(&path, b"old key").expect("Test file creation failed.");
+
+        let error = create_keystore(&path, b"new key").expect_err("must not overwrite a keystore");
+
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"old key");
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
