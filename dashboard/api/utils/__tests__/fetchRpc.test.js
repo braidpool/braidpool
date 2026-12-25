@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { inspect } from 'util';
 import { callRpc } from '../fetchRpc';
 
 jest.mock('axios', () => ({
@@ -119,10 +120,15 @@ describe('callRpc', () => {
     // Test case where axios fails but doesn't have response.data
     const axiosError = new Error('Network Error');
     axiosError.response = undefined; // No response object
+    axiosError.code = 'ECONNREFUSED';
+    axiosError.config = { auth: { username: 'rpcuser', password: 'rpcpass' } };
 
     mockAxios.post.mockRejectedValueOnce(axiosError);
 
-    await expect(callRpc(mockArgs, 1)).rejects.toThrow('Network Error');
+    const error = await callRpc(mockArgs, 1).catch((e) => e);
+    expect(error.message).toBe('Network Error');
+    expect(error.code).toBe('ECONNREFUSED');
+    expect(inspect(error)).not.toContain('rpcpass');
     expect(console.error).toHaveBeenCalledWith(
       'RPC call failed after 1 attempts.'
     );
