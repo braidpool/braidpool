@@ -255,6 +255,32 @@ impl Braid {
         }
         promoted
     }
+
+    /// True when a bead built on `prev_blockhash` sits `depth` or more cohorts from the end.
+    /// The scan stops at the first cohort made only of beads older than `since_bead`.
+    pub fn has_bead_on_at_depth(
+        &self,
+        prev_blockhash: bitcoin::BlockHash,
+        depth: usize,
+        since_bead: usize,
+    ) -> bool {
+        for (position, cohort) in self.cohorts.iter().rev().enumerate() {
+            if cohort.0.iter().all(|&index| index < since_bead) {
+                return false;
+            }
+            if position + 1 >= depth
+                && cohort.0.iter().any(|&index| {
+                    self.beads
+                        .get(index)
+                        .is_some_and(|bead| bead.block_header.prev_blockhash == prev_blockhash)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn resolve_parents(&self, bead: &Bead) -> Result<Vec<(u64, u32)>, BraidError> {
         bead.committed_metadata
             .parents
