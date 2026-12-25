@@ -1,4 +1,5 @@
 use crate::bead::Bead;
+use crate::committed_metadata::validate_committed_transactions;
 use crate::config::PoolNetwork;
 use crate::error::BraidError;
 use crate::utils::{compute_block_hash, BeadHash};
@@ -91,6 +92,12 @@ impl Braid {
     /// Attempts to extend the braid with the given bead.
     /// Returns true if the bead successfully extended the braid, false otherwise.
     pub fn extend(&mut self, bead: &Bead) -> AddBeadStatus {
+        if let Err(reason) =
+            validate_committed_transactions(&bead.committed_metadata.committed_transactions.0)
+        {
+            tracing::warn!(reason = %reason, "Rejecting bead with invalid committed_transactions");
+            return AddBeadStatus::InvalidBead;
+        }
         // If the braid is empty and bead has no parents, treat as genesis bead
         if self.beads.is_empty() && bead.committed_metadata.parents.is_empty() {
             tracing::debug!(
