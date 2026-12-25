@@ -26,8 +26,16 @@ jest.mock('recharts', () => ({
   BarChart: ({ children }: { children: React.ReactNode }) => (
     <div data-testid="barchart">{children}</div>
   ),
-  LineChart: ({ children }: { children: React.ReactNode }) => (
-    <div data-testid="linechart">{children}</div>
+  LineChart: ({
+    children,
+    data,
+  }: {
+    children: React.ReactNode;
+    data: Record<string, unknown>[];
+  }) => (
+    <div data-testid="linechart" data-points={JSON.stringify(data)}>
+      {children}
+    </div>
   ),
   Bar: () => <div data-testid="bar" />,
   Line: () => <div data-testid="line" />,
@@ -154,6 +162,32 @@ describe('BitcoinPriceTracker', () => {
     });
   });
 
+  it('plots hashprice history from the server', async () => {
+    render(<BitcoinPriceTracker />);
+    act(() => {
+      MockWebSocket.mockOpen();
+      MockWebSocket.mockMessage({
+        type: 'hashprice_update',
+        data: [
+          { time: 1795392000, hashprice: 21.5 },
+          { time: 1795478400, hashprice: 19.8 },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('$19.80/PH/day')).toBeInTheDocument();
+    });
+    const hashpriceChart = screen
+      .getByLabelText('Download hashprice chart')
+      .closest('.flex-col')!
+      .querySelector('[data-testid="linechart"]')!;
+    const points = JSON.parse(hashpriceChart.getAttribute('data-points')!);
+    expect(points.map((p: { hashprice: number }) => p.hashprice)).toEqual([
+      21.5, 19.8,
+    ]);
+  });
+
   it('fetches transactions on mount and periodically', async () => {
     jest.useFakeTimers();
     render(<BitcoinPriceTracker />);
@@ -193,7 +227,7 @@ describe('BitcoinPriceTracker', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('linechart')).toBeInTheDocument();
+      expect(screen.getAllByTestId('linechart')).toHaveLength(2);
     });
   });
 
@@ -292,7 +326,7 @@ describe('BitcoinPriceTracker', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('linechart')).toBeInTheDocument();
+      expect(screen.getAllByTestId('linechart')).toHaveLength(2);
     });
   });
 });

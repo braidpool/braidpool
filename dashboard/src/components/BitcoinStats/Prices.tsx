@@ -11,7 +11,7 @@ import {
   Line,
   CartesianGrid,
 } from 'recharts';
-import { GlobalStats, PriceData } from './Types';
+import { GlobalStats, HashpricePoint, PriceData } from './Types';
 import {
   formatLargeNumber,
   formatPrice,
@@ -29,6 +29,13 @@ import { Download } from 'lucide-react';
 import ContextualError from '../common/ContextualError';
 
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'JPY'] as const;
+
+const formatDay = (time: number) =>
+  new Date(time * 1000).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
 
 const BitcoinPriceTracker: React.FC = () => {
   const [currency, setCurrency] = useState<'USD' | 'EUR' | 'GBP' | 'JPY'>(
@@ -48,11 +55,14 @@ const BitcoinPriceTracker: React.FC = () => {
   const [priceHistory, setPriceHistory] = useState<
     { price: number; time: string }[]
   >([]);
+  const [hashprice, setHashprice] = useState<HashpricePoint[]>([]);
+  const latestHashprice = hashprice[hashprice.length - 1]?.hashprice;
   // MAX_HISTORY_ITEMS is imported from BeadsTab/Constants
   const showSkeletons = loading || !isConnected || (!priceData && !globalStats);
   const currencyRef = useRef(currency);
   const priceRangeChartRef = useRef<HTMLDivElement | null>(null);
   const priceHistoryChartRef = useRef<HTMLDivElement | null>(null);
+  const hashpriceChartRef = useRef<HTMLDivElement | null>(null);
 
   const handleDownloadPriceRange = () => {
     if (!priceRangeChartRef.current) return;
@@ -65,6 +75,11 @@ const BitcoinPriceTracker: React.FC = () => {
       priceHistoryChartRef.current,
       'bitcoin-price-history'
     );
+  };
+
+  const handleDownloadHashprice = () => {
+    if (!hashpriceChartRef.current) return;
+    downloadSvgFromContainer(hashpriceChartRef.current, 'bitcoin-hashprice');
   };
 
   useEffect(() => {
@@ -149,6 +164,8 @@ const BitcoinPriceTracker: React.FC = () => {
             }
             return prev;
           });
+        } else if (data.type === 'hashprice_update') {
+          setHashprice(data.data);
         }
       } catch (err) {
         console.error('Error parsing WebSocket message:', err);
@@ -503,11 +520,65 @@ const BitcoinPriceTracker: React.FC = () => {
 
         {/* Market Trends */}
         <div className="flex flex-col">
-          <p className="font-semibold text-base">Market Trends</p>
-          <span className="text-sm text-gray-500 mb-3">Coming soon...</span>
+          <div className="flex items-center gap-2">
+            <p className="font-semibold text-base">Hashprice (30d)</p>
+            <button
+              onClick={handleDownloadHashprice}
+              className="p-1.5 rounded text-gray-500 hover:text-gray-300 hover:bg-gray-800 transition-colors"
+              aria-label="Download hashprice chart"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+          </div>
+          <span className="text-sm text-gray-500">
+            Expected mining revenue per PH/s per day, in USD
+          </span>
+          <p className="text-base mb-3">
+            {latestHashprice === undefined
+              ? '--'
+              : `$${latestHashprice.toFixed(2)}/PH/day`}
+          </p>
 
-          <div className="w-full aspect-[4/3] max-w-lg mx-auto border-2 border-dashed border-gray-300 rounded-lg flex items-center justify-center">
-            <p className="text-gray-500">Additional visualization</p>
+          <div
+            ref={hashpriceChartRef}
+            className="w-full aspect-[4/3] max-w-lg mx-auto border border-gray-700 rounded-lg"
+          >
+            <ResponsiveContainer width="99%" height="100%">
+              <LineChart
+                data={hashprice}
+                margin={{ left: 10, right: 30, top: 20, bottom: 20 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis
+                  dataKey="time"
+                  tick={{ fontSize: 10 }}
+                  tickFormatter={formatDay}
+                />
+                <YAxis
+                  domain={['auto', 'auto']}
+                  tick={{ fontSize: 10 }}
+                  tickFormatter={(value) => `$${Number(value).toFixed(0)}`}
+                />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: 'black',
+                    border: '1px solid #ccc',
+                  }}
+                  formatter={(value) => [
+                    `$${Number(value).toFixed(2)}/PH/day`,
+                    'Hashprice',
+                  ]}
+                  labelFormatter={(label) => formatDay(Number(label))}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="hashprice"
+                  stroke="#f7931a"
+                  dot={false}
+                  isAnimationActive={false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
           </div>
         </div>
       </div>
