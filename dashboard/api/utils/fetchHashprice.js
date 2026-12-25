@@ -23,7 +23,8 @@ export async function fetchHashprice() {
       const adjustment = adjustments.findLast(
         ([, height]) => height <= avgHeight
       );
-      if (!adjustment) continue;
+      // USD is missing when the mempool instance has price indexing disabled
+      if (!adjustment || !USD) continue;
       const difficulty = adjustment[2];
       const hashprice =
         ((avgRewards / 1e8) * USD * 1e15 * DAY) /

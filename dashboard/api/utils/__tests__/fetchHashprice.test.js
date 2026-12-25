@@ -38,6 +38,12 @@ describe('fetchHashprice', () => {
           avgRewards: 312500000,
           USD: 48000,
         },
+        // no USD when price indexing is off, skipped
+        {
+          avgHeight: 350,
+          timestamp: DAY_2 + 300,
+          avgRewards: 312500000,
+        },
         // 3.125 BTC * $40,000 * 1e-4 / 2 = $6.25
         {
           avgHeight: 400,
