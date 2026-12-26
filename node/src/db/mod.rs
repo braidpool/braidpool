@@ -3,29 +3,47 @@ use crate::bead::Bead;
 use crate::braid::Braid;
 use crate::error::{BraidError, DBErrors};
 use crate::utils::compute_block_hash;
+use bitcoin::BlockHash;
 pub mod audit_db_handlers;
 pub mod db_handlers;
 pub mod init_db;
 #[derive(Debug, Clone)]
 pub struct BeadInsertData {
     pub bead: Bead,
-    pub bead_id: usize,
-    pub parent_refs: Vec<(u64, u32)>,
+    /// Parent hash and the parent's start timestamp.
+    pub parent_refs: Vec<(BlockHash, u32)>,
 }
 
 impl BeadInsertData {
     /// Resolves a bead into a [`BeadInsertData`] using the braid's index mapping.
     pub fn resolve(braid: &Braid, bead: &Bead) -> Result<Self, BraidError> {
-        let &bead_id = braid
-            .bead_index_mapping
-            .get(&braid.compute_bead_hash(bead))
-            .ok_or(BraidError::BeadNotIndexed {
-                bead: braid.compute_bead_hash(bead),
-            })?;
+        let bead_hash = braid.compute_bead_hash(bead);
+        if !braid.bead_index_mapping.contains_key(&bead_hash) {
+            return Err(BraidError::BeadNotIndexed { bead: bead_hash });
+        }
+        let parent_refs =
+            bead.committed_metadata
+                .parents
+                .iter()
+                .map(|parent_hash| {
+                    let &parent_index = braid.bead_index_mapping.get(parent_hash).ok_or(
+                        BraidError::MissingParent {
+                            bead: bead_hash,
+                            parent: *parent_hash,
+                        },
+                    )?;
+                    Ok((
+                        *parent_hash,
+                        braid.beads[parent_index]
+                            .committed_metadata
+                            .start_timestamp
+                            .to_consensus_u32(),
+                    ))
+                })
+                .collect::<Result<_, BraidError>>()?;
         Ok(BeadInsertData {
-            parent_refs: braid.resolve_parents(bead)?,
+            parent_refs,
             bead: bead.clone(),
-            bead_id,
         })
     }
     pub fn resolve_many<'a>(
