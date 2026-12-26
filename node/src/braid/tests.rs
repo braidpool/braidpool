@@ -2492,6 +2492,82 @@ fn test_extend_promotes_transitive_orphan_chain() {
 }
 
 #[test]
+fn test_extend_accepts_up_to_max_committed_transactions() {
+    use crate::committed_metadata::MAX_COMMITTED_TRANSACTIONS;
+    use bitcoin::hashes::Hash;
+    use bitcoin::Txid;
+
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+
+    let mut child = emit_bead();
+    child
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&genesis.block_header, braid.network));
+    child.committed_metadata.committed_transactions.0 = (1..=MAX_COMMITTED_TRANSACTIONS as u8)
+        .map(|b| Txid::from_byte_array([b; 32]))
+        .collect();
+
+    assert!(matches!(
+        braid.extend(&child),
+        AddBeadStatus::BeadAdded { .. }
+    ));
+    assert_eq!(braid.beads.len(), 2);
+}
+
+#[test]
+fn test_extend_rejects_too_many_committed_transactions() {
+    use crate::committed_metadata::MAX_COMMITTED_TRANSACTIONS;
+    use bitcoin::hashes::Hash;
+    use bitcoin::Txid;
+
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+
+    let mut bad_bead = emit_bead();
+    bad_bead
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&genesis.block_header, braid.network));
+    bad_bead.committed_metadata.committed_transactions.0 = (1..=(MAX_COMMITTED_TRANSACTIONS as u8
+        + 1))
+        .map(|b| Txid::from_byte_array([b; 32]))
+        .collect();
+
+    assert!(matches!(
+        braid.extend(&bad_bead),
+        AddBeadStatus::InvalidBead
+    ));
+    assert_eq!(braid.beads.len(), 1);
+    assert!(braid.orphan_beads.is_empty());
+}
+
+#[test]
+fn test_extend_rejects_duplicate_committed_transactions() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::Txid;
+
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+
+    let mut bad_bead = emit_bead();
+    bad_bead
+        .committed_metadata
+        .parents
+        .push(compute_block_hash(&genesis.block_header, braid.network));
+    let dup = Txid::from_byte_array([0xaa; 32]);
+    bad_bead.committed_metadata.committed_transactions.0 = vec![dup, dup];
+
+    assert!(matches!(
+        braid.extend(&bad_bead),
+        AddBeadStatus::InvalidBead
+    ));
+    assert_eq!(braid.beads.len(), 1);
+    assert!(braid.orphan_beads.is_empty());
+}
+
+#[test]
 fn test_get_beads_after_returns_parents_before_children() {
     //   G(0) -> A(1); A -> B(2); A -> C(3); B -> D(4)
     // Cohorts are {G}, {A}, {B, C, D} and the tips are C and D.

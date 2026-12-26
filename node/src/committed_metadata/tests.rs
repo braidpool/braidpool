@@ -349,6 +349,7 @@ fn test_committed_metadata_consensus_field_order_decode() {
     let mut reader = &bytes[..];
 
     let decoded_txids = TxIdVec::consensus_decode(&mut reader).unwrap();
+    let decoded_committed_transactions = TxIdVec::consensus_decode(&mut reader).unwrap();
     let decoded_parents = Vec::<BeadHash>::consensus_decode(&mut reader).unwrap();
     let decoded_parent_times = TimeVec::consensus_decode(&mut reader).unwrap();
     let decoded_payout = String::consensus_decode(&mut reader).unwrap();
@@ -361,6 +362,7 @@ fn test_committed_metadata_consensus_field_order_decode() {
     let decoded_miner_ip = String::consensus_decode(&mut reader).unwrap();
 
     assert_eq!(decoded_txids, TxIdVec(txids));
+    assert_eq!(decoded_committed_transactions, TxIdVec(vec![]));
     assert_eq!(decoded_parents, parents);
     assert_eq!(
         decoded_parent_times,
@@ -408,6 +410,7 @@ fn test_committed_metadata_consensus_parents_are_canonical() {
 
     let bytes = serialize(&metadata);
     let mut reader = &bytes[..];
+    let _ = TxIdVec::consensus_decode(&mut reader).unwrap();
     let _ = TxIdVec::consensus_decode(&mut reader).unwrap();
     let decoded_parents = Vec::<BeadHash>::consensus_decode(&mut reader).unwrap();
 
@@ -502,5 +505,66 @@ fn an_oversized_length_prefix_is_refused_before_reading() {
     assert!(
         matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
         "expected the bound error, not running out of input: {err:?}"
+    );
+}
+
+#[test]
+fn decoding_committed_transactions_at_the_bound_succeeds() {
+    use bitcoin::hashes::Hash;
+
+    let mut metadata = CommittedMetadata::default();
+    let txids: Vec<Txid> = (1..=MAX_COMMITTED_TRANSACTIONS as u8)
+        .map(|b| Txid::from_byte_array([b; 32]))
+        .collect();
+    metadata.committed_transactions = TxIdVec(txids.clone());
+
+    let back = deserialize::<CommittedMetadata>(&serialize(&metadata))
+        .expect("5 distinct committed_transactions must decode");
+    assert_eq!(back.committed_transactions.0, txids);
+}
+
+#[test]
+fn decoding_too_many_committed_transactions_fails() {
+    use bitcoin::hashes::Hash;
+
+    let mut metadata = CommittedMetadata::default();
+    metadata.committed_transactions = TxIdVec(
+        (1..=(MAX_COMMITTED_TRANSACTIONS as u8 + 1))
+            .map(|b| Txid::from_byte_array([b; 32]))
+            .collect(),
+    );
+
+    let err = deserialize::<CommittedMetadata>(&serialize(&metadata))
+        .expect_err("more than 5 committed_transactions must not decode");
+    assert!(
+        format!("{err:?}").contains("committed_transactions exceeds maximum"),
+        "refused for the wrong reason: {err:?}"
+    );
+}
+
+#[test]
+fn oversized_committed_transactions_length_prefix_is_refused_before_reading() {
+    let prefix = serialize(&((MAX_COMMITTED_TRANSACTIONS + 1) as u64));
+    let err = decode_bounded_committed_transactions(&mut prefix.as_slice())
+        .expect_err("a length prefix above 5 must be refused before reading txids");
+    assert!(
+        matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
+        "expected InvalidData bound error, not EOF: {err:?}"
+    );
+}
+
+#[test]
+fn decoding_duplicate_committed_transactions_fails() {
+    use bitcoin::hashes::Hash;
+
+    let mut metadata = CommittedMetadata::default();
+    let dup = Txid::from_byte_array([0xaa; 32]);
+    metadata.committed_transactions = TxIdVec(vec![dup, dup]);
+
+    let err = deserialize::<CommittedMetadata>(&serialize(&metadata))
+        .expect_err("duplicate committed_transactions must not decode");
+    assert!(
+        format!("{err:?}").contains("duplicate txid"),
+        "refused for the wrong reason: {err:?}"
     );
 }
