@@ -601,32 +601,9 @@ impl UpstreamPoolClient {
                 } => {
                     match configure {
                         Some((params, request_id, response_tx)) => {
-                            // Check cache first
-                            let cache = self.upstream_cache.read().await;
-
-                            if let Some(cached_response) = &cache.configure_response {
-                                if cached_response.is_valid() {
-                                    info!("Serving mining.configure from cache");
-
-                                    let response = serde_json::json!({
-                                        "id": request_id,
-                                        "result": cached_response.value.get("result").cloned().unwrap_or(serde_json::json!({})),
-                                        "error": null
-                                    });
-
-                                    if let Err(e) = response_tx.send(response).await {
-                                        error!("Failed to send cached configure response: {}", e);
-                                    }
-
-                                    drop(cache);
-                                    continue;
-                                }
-                            }
-
-                            drop(cache);
-
-                            // If cache miss or expired, forward to upstream
-                            info!("Cache miss for mining.configure - forwarding to upstream pool");
+                            // Each miner can ask for different extensions, so every
+                            // mining.configure goes to the upstream pool.
+                            info!("Forwarding mining.configure to upstream pool");
 
                            match tokio::time::timeout(
                                 WRITE_TIMEOUT,
@@ -834,14 +811,7 @@ impl UpstreamPoolClient {
                 if let Some(request_id) = id.as_u64() {
                     // Check if this is a pending configure request
                     if let Some(response_tx) = self.pending_requests.remove(&request_id) {
-                        info!("Received configure response from upstream, caching it");
-                        let msg_clone = msg.clone();
-
-                        // Cache the response for future use
-                        {
-                            let mut cache = self.upstream_cache.write().await;
-                            cache.set_configure(msg_clone);
-                        }
+                        info!("Received configure response from upstream");
 
                         if let Err(e) = response_tx.send(msg.clone()).await {
                             error!("Failed to forward response to miner: {}", e);
@@ -1821,5 +1791,190 @@ mod tests {
             }
             _ => panic!("Expected InvalidMethodParams due to wrong extranonce2 length"),
         }
+    }
+
+    /// Mock upstream pool that answers mining.configure based on the request it gets.
+    /// When `reject_first` is set, the first mining.configure gets an error.
+    async fn mock_pool_configure(listener: tokio::net::TcpListener, reject_first: bool) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut configure_count = 0;
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = FramedRead::new(BufReader::new(reader), LinesCodec::new());
+        while let Some(Ok(line)) = lines.next().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let reply = match msg["method"].as_str() {
+                Some("mining.subscribe") => json!({
+                    "id": msg["id"],
+                    "result": [[["mining.notify", "ae6812eb4cd7735a302a8a9dd95cf71f"]], "08000002", 4],
+                    "error": null
+                }),
+                Some("mining.authorize") => {
+                    json!({"id": msg["id"], "result": true, "error": null})
+                }
+                Some("mining.configure") => {
+                    configure_count += 1;
+                    if reject_first && configure_count == 1 {
+                        let reply = json!({
+                            "id": msg["id"],
+                            "result": null,
+                            "error": [20, "Unknown extension", null]
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    let features = msg["params"][0].as_array().cloned().unwrap_or_default();
+                    if features.iter().any(|f| f == "version-rolling") {
+                        json!({
+                            "id": msg["id"],
+                            "result": {
+                                "version-rolling": true,
+                                "version-rolling.mask": "1fffe000",
+                                "version-rolling.min-bit-count": 2
+                            },
+                            "error": null
+                        })
+                    } else {
+                        json!({
+                            "id": msg["id"],
+                            "result": {"minimum-difficulty": true, "version-rolling": false},
+                            "error": null
+                        })
+                    }
+                }
+                _ => continue,
+            };
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Start an upstream client against a mock pool on a local port.
+    async fn start_client_with_mock_pool(
+        reject_first: bool,
+    ) -> (
+        mpsc::Sender<(Value, u64, mpsc::Sender<Value>)>,
+        tokio::task::JoinHandle<Result<(), StratumErrors>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(mock_pool_configure(listener, reject_first));
+
+        let config = UpstreamPoolConfig {
+            hostname: addr.ip().to_string(),
+            port: addr.port(),
+            username: "test".to_string(),
+            password: "pass".to_string(),
+        };
+        let (_share_tx, share_rx) = mpsc::channel(10);
+        let (job_tx, _job_rx) = mpsc::channel(10);
+        let (notification_tx, _notification_rx) = mpsc::channel(10);
+        let (response_tx, _response_rx) = mpsc::channel(10);
+        let (configure_tx, configure_rx) = mpsc::channel(10);
+        let (audit_log_tx, _audit_log_rx) = mpsc::channel(10);
+        let braid_arc = Arc::new(tokio::sync::RwLock::new(Braid::new(
+            vec![],
+            PoolNetwork::Bitcoin(bitcoin::Network::Bitcoin),
+        )));
+        let audit_dag_arc = Arc::new(futures::lock::Mutex::new(crate::audit::AuditDAG::new(
+            braid_arc,
+        )));
+        let client = UpstreamPoolClient::new(
+            config,
+            Arc::new(tokio::sync::Mutex::new(share_rx)),
+            job_tx,
+            notification_tx,
+            response_tx,
+            None,
+            None,
+            Arc::new(tokio::sync::Mutex::new(configure_rx)),
+            UpstreamCache::new(),
+            audit_log_tx,
+            audit_dag_arc,
+        );
+        (configure_tx, tokio::spawn(client.run()))
+    }
+
+    #[tokio::test]
+    async fn test_each_miner_gets_its_own_configure_response() {
+        let (configure_tx, client_task) = start_client_with_mock_pool(false).await;
+
+        // Miner A asks for minimum difficulty only.
+        let (tx_a, mut rx_a) = mpsc::channel(1);
+        configure_tx
+            .send((json!([["minimum-difficulty"], {}]), 1, tx_a))
+            .await
+            .unwrap();
+        let resp_a = tokio::time::timeout(Duration::from_secs(5), rx_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Miner B asks for version rolling.
+        let (tx_b, mut rx_b) = mpsc::channel(1);
+        configure_tx
+            .send((
+                json!([["version-rolling"], {"version-rolling.mask": "ffffffff", "version-rolling.min-bit-count": 2}]),
+                2,
+                tx_b,
+            ))
+            .await
+            .unwrap();
+        let resp_b = tokio::time::timeout(Duration::from_secs(5), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        client_task.abort();
+        assert_eq!(resp_a["result"]["version-rolling"], json!(false));
+        assert_eq!(
+            resp_b["result"]["version-rolling"],
+            json!(true),
+            "miner B asked for version rolling but got miner A's response"
+        );
+        assert_eq!(resp_b["result"]["version-rolling.mask"], json!("1fffe000"));
+    }
+
+    #[tokio::test]
+    async fn test_configure_error_is_not_reused_for_next_miner() {
+        let (configure_tx, client_task) = start_client_with_mock_pool(true).await;
+
+        // The pool rejects miner A's request.
+        let (tx_a, mut rx_a) = mpsc::channel(1);
+        configure_tx
+            .send((json!([["unknown-extension"], {}]), 1, tx_a))
+            .await
+            .unwrap();
+        let resp_a = tokio::time::timeout(Duration::from_secs(5), rx_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Miner B sends a valid request after that.
+        let (tx_b, mut rx_b) = mpsc::channel(1);
+        configure_tx
+            .send((
+                json!([["version-rolling"], {"version-rolling.mask": "ffffffff"}]),
+                2,
+                tx_b,
+            ))
+            .await
+            .unwrap();
+        let resp_b = tokio::time::timeout(Duration::from_secs(5), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        client_task.abort();
+        assert_eq!(resp_a["error"][0], json!(20));
+        assert_eq!(
+            resp_b["result"]["version-rolling"],
+            json!(true),
+            "miner B got the error saved from miner A: {resp_b}"
+        );
     }
 }
