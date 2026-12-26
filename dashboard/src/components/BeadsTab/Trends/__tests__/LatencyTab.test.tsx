@@ -1,4 +1,10 @@
-import { render, screen, act, cleanup } from '@testing-library/react';
+import {
+  render,
+  screen,
+  act,
+  cleanup,
+  fireEvent,
+} from '@testing-library/react';
 import LatencyTab from '../LatencyTab';
 import { beforeEach, describe, it, afterEach } from '@jest/globals';
 
@@ -150,16 +156,73 @@ describe('<LatencyTab />', () => {
     jest.useRealTimers();
   });
 
-  it('handles websocket error and shows fallback', async () => {
+  it('handles websocket error and shows warning chip with details on expand', async () => {
+    jest.useFakeTimers();
     render(<LatencyTab timeRange="24h" />);
 
     act(() => {
       wsInstances[0].onerror(new Event('error'));
     });
 
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    const chip = screen.getByRole('button', { name: /backend offline/i });
+    expect(chip).toBeInTheDocument();
+    expect(screen.queryByText(/Loading latency data/i)).not.toBeInTheDocument();
+
+    fireEvent.click(chip);
+    expect(screen.getByText('Error:')).toBeInTheDocument();
     expect(
-      await screen.findByText(/Loading latency data/i)
+      screen.getByText(/could not connect to websocket/i)
     ).toBeInTheDocument();
+    expect(screen.getByText('Possible fix:')).toBeInTheDocument();
+    expect(
+      screen.getByText(/start the dashboard api server/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Technical Details')).toBeInTheDocument();
+    jest.useRealTimers();
+  });
+
+  it('handles error messages from server', async () => {
+    jest.useFakeTimers();
+
+    render(<LatencyTab timeRange="24h" />);
+
+    act(() => {
+      jest.advanceTimersByTime(10);
+    });
+
+    act(() => {
+      wsInstances[0].onmessage({
+        data: JSON.stringify({
+          type: 'error',
+          data: { message: 'Error fetching latency data' },
+        }),
+      });
+    });
+
+    expect(
+      screen.getByText(/Error fetching latency data/i)
+    ).toBeInTheDocument();
+
+    jest.useRealTimers();
+  });
+
+  it('handles malformed JSON messages', async () => {
+    jest.useFakeTimers();
+
+    render(<LatencyTab timeRange="24h" />);
+
+    act(() => {
+      jest.advanceTimersByTime(10);
+    });
+
+    act(() => {
+      wsInstances[0].onmessage({ data: 'invalid json' });
+    });
+
+    expect(screen.getByText(/Failed to parse data/i)).toBeInTheDocument();
+
+    jest.useRealTimers();
   });
 
   it('cleans up websocket connection on unmount', () => {

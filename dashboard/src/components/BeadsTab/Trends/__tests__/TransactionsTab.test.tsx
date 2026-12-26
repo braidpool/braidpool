@@ -1,4 +1,10 @@
-import { render, screen, act, cleanup } from '@testing-library/react';
+import {
+  render,
+  screen,
+  act,
+  cleanup,
+  fireEvent,
+} from '@testing-library/react';
 import TransactionsTab from '../TransactionsTab';
 import '@testing-library/jest-dom';
 
@@ -204,7 +210,8 @@ describe('<TransactionsTab />', () => {
     jest.useRealTimers();
   });
 
-  it('handles websocket error and shows error state', async () => {
+  it('handles websocket error and shows warning chip with details on expand', async () => {
+    jest.useFakeTimers();
     render(
       <TransactionsTab
         timeRange="24h"
@@ -217,10 +224,16 @@ describe('<TransactionsTab />', () => {
       wsInstances[0].onerror(new Event('error'));
     });
 
-    expect(
-      await screen.findByText(/WebSocket connection error/)
-    ).toBeInTheDocument();
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    const chip = screen.getByRole('button', { name: /backend offline/i });
+    expect(chip).toBeInTheDocument();
     expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+
+    fireEvent.click(chip);
+    expect(screen.getByText('Error:')).toBeInTheDocument();
+    expect(screen.getByText('Possible fix:')).toBeInTheDocument();
+    expect(screen.getByText('Technical Details')).toBeInTheDocument();
+    jest.useRealTimers();
   });
 
   it('handles error messages from server', async () => {
@@ -254,6 +267,41 @@ describe('<TransactionsTab />', () => {
     jest.useRealTimers();
   });
 
+  it('ignores server error messages tagged for a different stream source', async () => {
+    jest.useFakeTimers();
+
+    render(
+      <TransactionsTab
+        timeRange="24h"
+        chartHovered={false}
+        setChartHovered={mockSetChartHovered}
+      />
+    );
+
+    act(() => {
+      jest.advanceTimersByTime(10);
+    });
+
+    act(() => {
+      wsInstances[0].onmessage({
+        data: JSON.stringify({
+          type: 'error',
+          data: {
+            source: 'mempool',
+            title: 'External data API unreachable',
+            message: 'Could not reach upstream data API.',
+          },
+        }),
+      });
+    });
+
+    expect(
+      screen.queryByText(/External data API unreachable/)
+    ).not.toBeInTheDocument();
+
+    jest.useRealTimers();
+  });
+
   it('handles malformed JSON messages', async () => {
     jest.useFakeTimers();
 
@@ -278,7 +326,7 @@ describe('<TransactionsTab />', () => {
     jest.useRealTimers();
   });
 
-  it('shows disconnected state when connection is lost', async () => {
+  it('shows connection lost warning when connection is lost', async () => {
     jest.useFakeTimers();
 
     render(
@@ -297,7 +345,7 @@ describe('<TransactionsTab />', () => {
       wsInstances[0].onclose();
     });
 
-    expect(await screen.findByText('Disconnected')).toBeInTheDocument();
+    expect(await screen.findByText('Connection lost')).toBeInTheDocument();
 
     jest.useRealTimers();
   });

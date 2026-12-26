@@ -25,7 +25,7 @@ async function getBlockFeeCurrencyRates() {
   }
 }
 
-export async function fetchMempoolStats() {
+export async function fetchMempoolStats({ onError, onSuccess } = {}) {
   try {
     const statsRes = await axios.get(`${process.env.MEMPOOL_URL}/api/mempool`);
     const feesRes = await axios.get(
@@ -90,6 +90,7 @@ export async function fetchMempoolStats() {
         ]
       : [];
 
+    onSuccess?.();
     return {
       mempool: {
         count,
@@ -111,6 +112,7 @@ export async function fetchMempoolStats() {
     };
   } catch (error) {
     console.error('[fetchMempoolStats] Failed to fetch:', error.message);
+    onError?.(error);
     return null;
   }
 }

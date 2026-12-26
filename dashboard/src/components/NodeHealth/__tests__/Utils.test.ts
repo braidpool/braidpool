@@ -28,6 +28,7 @@ describe('TABS', () => {
       { label: 'Peers', value: 'peers' },
       { label: 'Network', value: 'bandwidth' },
       { label: 'Mempool', value: 'mempool' },
+      { label: 'Logs / Diagnostics', value: 'logs' },
     ]);
   });
 });

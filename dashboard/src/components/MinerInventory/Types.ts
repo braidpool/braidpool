@@ -35,6 +35,8 @@ export interface Miner {
   // Hardware
   fan_speeds: number[];
   chip_count: number;
+  frequency?: number;
+  expected_frequency?: number;
 
   // Pool
   primary_pool: string;

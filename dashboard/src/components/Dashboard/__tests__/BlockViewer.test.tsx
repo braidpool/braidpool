@@ -8,14 +8,22 @@ import { Block } from '../Types';
 const originalWebSocket = global.WebSocket;
 
 class MockWebSocket {
-  onopen: Function = () => {};
-  onmessage: Function = () => {};
-  onerror: Function = () => {};
-  onclose: Function = () => {};
-  close = jest.fn();
+  onopen: Function | null = () => {};
+  onmessage: Function | null = () => {};
+  onerror: Function | null = () => {};
+  onclose: Function | null = () => {};
+  protected timers: ReturnType<typeof setTimeout>[] = [];
+  close = jest.fn(() => {
+    this.timers.forEach(clearTimeout);
+    this.timers = [];
+  });
   send = jest.fn();
   readyState = 1;
   url: string;
+
+  protected schedule(fn: () => void, ms: number) {
+    this.timers.push(setTimeout(fn, ms));
+  }
 
   constructor(url: string) {
     if (
@@ -27,7 +35,7 @@ class MockWebSocket {
       throw new SyntaxError('Invalid WebSocket URL');
     }
     this.url = url;
-    setTimeout(() => this.onopen({}), 10); // Simulate connection open
+    this.schedule(() => this.onopen?.({}), 10); // Simulate connection open
   }
 }
 
@@ -95,6 +103,7 @@ describe('BlockViewer Component', () => {
   ];
 
   beforeEach(() => {
+    global.WebSocket = MockWebSocket as any;
     jest.spyOn(Utils, 'fetchPreviousBlocks').mockResolvedValue(mockBlocks);
   });
 
@@ -130,6 +139,81 @@ describe('BlockViewer Component', () => {
     });
   });
 
+  it('shows compact warning icon button and reveals details on click when backend is unreachable', async () => {
+    (Utils.fetchPreviousBlocks as jest.Mock).mockRejectedValue(
+      new Error('Failed to fetch')
+    );
+    render(<BlockViewer />);
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /service offline/i })
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText(/start the local block\/mempool api/i)
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /service offline/i }));
+    expect(screen.getByText('Error:')).toBeInTheDocument();
+    expect(screen.getByText(/could not reach/i)).toBeInTheDocument();
+    expect(screen.getByText('Possible fix:')).toBeInTheDocument();
+    expect(
+      screen.getByText(/start the local block\/mempool api/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: /view details in node health/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows compact error icon button when backend returns a server error', async () => {
+    (Utils.fetchPreviousBlocks as jest.Mock).mockRejectedValue(
+      new Error('Network response was not ok')
+    );
+    render(<BlockViewer />);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+    const chip = screen.getByRole('button', {
+      name: /failed to load blocks/i,
+    });
+    expect(chip).toBeInTheDocument();
+
+    fireEvent.click(chip);
+    expect(
+      screen.getByRole('link', { name: /view details in node health/i })
+    ).toHaveAttribute('href', '/node-health');
+  });
+
+  it('shows Last updated timestamp once blocks are loaded', async () => {
+    render(<BlockViewer />);
+    await waitFor(() => {
+      expect(screen.getByText(/last updated:/i)).toBeInTheDocument();
+    });
+  });
+
+  it('keeps blocks visible and shows compact warning icon button on live WebSocket disconnect', async () => {
+    class DisconnectMockWebSocket extends MockWebSocket {
+      constructor(url: string) {
+        super(url);
+        this.schedule(() => {
+          this.onclose?.({ code: 1006, reason: '' });
+        }, 25);
+      }
+    }
+
+    global.WebSocket = DisconnectMockWebSocket as any;
+
+    render(<BlockViewer />);
+    await waitFor(() => {
+      expect(screen.getByText(/block explorer/i)).toBeInTheDocument();
+      expect(screen.getByRole('status')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /connection lost/i })
+      ).toBeInTheDocument();
+    });
+  });
+
   it('opens block dialog when a block is clicked', async () => {
     render(<BlockViewer />);
     await waitFor(() => screen.getByText(/block explorer/i));
@@ -151,7 +235,7 @@ describe('BlockViewer Component', () => {
     class ErrorMockWebSocket extends MockWebSocket {
       constructor(url: string) {
         super(url);
-        setTimeout(() => this.onerror(new Event('error')), 10);
+        this.schedule(() => this.onerror?.(new Event('error')), 10);
       }
     }
 
@@ -167,8 +251,8 @@ describe('BlockViewer Component', () => {
     class MessageMockWebSocket extends MockWebSocket {
       constructor(url: string) {
         super(url);
-        setTimeout(() => {
-          this.onmessage({
+        this.schedule(() => {
+          this.onmessage?.({
             data: JSON.stringify({
               block: createMockBlock('ws-new-block', 12346),
             }),

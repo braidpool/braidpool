@@ -1,5 +1,11 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import {
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+  act,
+} from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MempoolData } from '../Types';
 
@@ -364,13 +370,14 @@ describe('MempoolLatencyStats', () => {
     });
 
     test('handles WebSocket errors gracefully', async () => {
+      jest.useFakeTimers();
       const consoleSpy = jest
         .spyOn(console, 'error')
         .mockImplementation(() => {});
 
       render(<MempoolLatencyStats />);
 
-      await waitFor(() => {
+      act(() => {
         if (mockWebSocketInstance?.onerror) {
           const errorEvent = new Event('error');
           mockWebSocketInstance.onerror(errorEvent);
@@ -381,7 +388,17 @@ describe('MempoolLatencyStats', () => {
         '[WebSocket] Error:',
         expect.any(Event)
       );
+      const chip = screen.getByRole('button', {
+        name: /backend offline/i,
+      });
+      expect(chip).toBeInTheDocument();
+
+      fireEvent.click(chip);
+      expect(screen.getByText('Error:')).toBeInTheDocument();
+      expect(screen.getByText('Possible fix:')).toBeInTheDocument();
+      expect(screen.getByText('Technical Details')).toBeInTheDocument();
       consoleSpy.mockRestore();
+      jest.useRealTimers();
     });
 
     test('cleans up WebSocket on unmount', () => {
@@ -429,18 +446,23 @@ describe('MempoolLatencyStats', () => {
       render(<MempoolLatencyStats />);
 
       await waitFor(() => {
-        if (mockWebSocketInstance?.onmessage) {
-          const messageEvent = new MessageEvent('message', {
-            data: 'invalid json',
-          });
-          mockWebSocketInstance.onmessage(messageEvent);
-        }
+        expect(mockWebSocketInstance?.readyState).toBe(WebSocket.OPEN);
       });
+
+      if (mockWebSocketInstance?.onmessage) {
+        const messageEvent = new MessageEvent('message', {
+          data: 'invalid json',
+        });
+        mockWebSocketInstance.onmessage(messageEvent);
+      }
 
       expect(consoleSpy).toHaveBeenCalledWith(
         'WebSocket message parse error:',
         expect.any(Error)
       );
+      await waitFor(() => {
+        expect(screen.getByText(/Failed to parse data/i)).toBeInTheDocument();
+      });
       consoleSpy.mockRestore();
     });
 

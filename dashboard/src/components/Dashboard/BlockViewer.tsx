@@ -1,11 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import RecentBlocksTable from './RecentBlocksTable';
 import colors from '../../theme/colors';
 import { Block } from './Types';
 import { fetchPreviousBlocks } from './Utils';
 import BlockInfoDialog from './BlockDialog';
-import { WEBSOCKET_URLS } from '../../URLs';
-import { Loader } from 'lucide-react';
+import { getBraidPoolBlocksUrl, WEBSOCKET_URLS } from '../../URLs';
+import { Clock, Loader } from 'lucide-react';
+import ContextualError, {
+  ContextualErrorSeverity,
+} from '../common/ContextualError';
+
+const isNetworkConnectionError = (message: string): boolean =>
+  /failed to fetch|networkerror|load failed|econnrefused|err_connection_refused/i.test(
+    message
+  );
 
 const BlockViewer: React.FC = () => {
   const [nextBlock, setNextBlock] = useState<Block | null>(null);
@@ -13,28 +21,104 @@ const BlockViewer: React.FC = () => {
   const [isConnected, setIsConnected] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedBlock, setSelectedBlock] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [errorHint, setErrorHint] = useState<string | undefined>(undefined);
+  const [errorLine, setErrorLine] = useState<string | undefined>(undefined);
+  const [errorSeverity, setErrorSeverity] =
+    useState<ContextualErrorSeverity>('error');
+  const [errorDetails, setErrorDetails] = useState<unknown>(undefined);
+
+  const hasConnectedRef = useRef(false);
+  const errorSourceRef = useRef<'http' | 'ws' | null>(null);
+
+  const setBanner = (
+    message: string,
+    severity: ContextualErrorSeverity,
+    hint: string,
+    details: unknown,
+    errLine?: string
+  ) => {
+    setError(message);
+    setErrorSeverity(severity);
+    setErrorHint(hint);
+    setErrorDetails(details);
+    setErrorLine(errLine);
+  };
+
+  const clearBanner = (source?: 'http' | 'ws') => {
+    if (source === 'http' && errorSourceRef.current === 'ws') return;
+    errorSourceRef.current = null;
+    setError(null);
+    setErrorHint(undefined);
+    setErrorDetails(undefined);
+    setErrorLine(undefined);
+  };
 
   useEffect(() => {
+    let isMounted = true;
+
     const getBlocks = async () => {
       setIsLoading(true);
       try {
         const data = await fetchPreviousBlocks();
+        if (!isMounted) return;
         setPreviousBlocks(data);
+        setLastUpdated(new Date().toLocaleTimeString());
+        clearBanner('http');
       } catch (err) {
+        if (!isMounted) return;
         console.log('Could not load blocks');
+        const message =
+          err instanceof Error ? err.message : 'Failed to load blocks';
+        const isOffline = isNetworkConnectionError(message);
+        const blocksEndpoint = getBraidPoolBlocksUrl();
+        let blocksHost = blocksEndpoint;
+        try {
+          blocksHost = new URL(blocksEndpoint).host;
+        } catch {
+          // Keep full endpoint if URL parsing fails
+        }
+        errorSourceRef.current = 'http';
+        setBanner(
+          isOffline
+            ? `Service offline (${blocksHost})`
+            : 'Failed to load blocks',
+          isOffline ? 'warning' : 'error',
+          isOffline
+            ? `Start the local block/mempool API at ${blocksHost} to view live blocks.`
+            : `The server returned an error (${message}).`,
+          {
+            component: 'BlockViewer',
+            action: 'fetchPreviousBlocks',
+            endpoint: blocksEndpoint,
+            method: 'GET',
+            error: message,
+          },
+          isOffline ? `Could not reach ${blocksEndpoint}` : undefined
+        );
       } finally {
-        setIsLoading(false);
+        if (isMounted) {
+          setIsLoading(false);
+        }
       }
     };
 
     getBlocks();
+
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
   // Setup WebSocket for next block updates via mempool API - Note - it shows 8080but works as backend for API's websocket
   useEffect(() => {
+    let isMounted = true;
     const socket = new WebSocket(WEBSOCKET_URLS.BLOCK_VIEWER_WEBSOCKET);
 
     socket.onopen = () => {
+      if (!isMounted) return;
+      hasConnectedRef.current = true;
       setIsConnected(true);
       socket.send(
         JSON.stringify({
@@ -45,11 +129,28 @@ const BlockViewer: React.FC = () => {
     };
 
     socket.onmessage = (event: MessageEvent) => {
+      if (!isMounted) return;
       try {
         const data = JSON.parse(event.data);
 
+        if (data.type === 'error') {
+          const msg =
+            typeof data.data === 'string'
+              ? data.data
+              : data.data?.message || data.message || 'Unknown backend error';
+          errorSourceRef.current = 'ws';
+          setBanner('Stream error', 'error', `Backend reported: ${msg}`, {
+            component: 'BlockViewer',
+            endpoint: WEBSOCKET_URLS.BLOCK_VIEWER_WEBSOCKET,
+            payload: data,
+          });
+          return;
+        }
+
         if (data.block) {
           setNextBlock(data.block);
+          setLastUpdated(new Date().toLocaleTimeString());
+          clearBanner();
           // Add to previous blocks if not already there
           setPreviousBlocks((prev) => {
             const exists = prev.some((b) => b.id === data.block.id);
@@ -61,20 +162,62 @@ const BlockViewer: React.FC = () => {
         }
       } catch (err) {
         console.error('Failed to parse WS message', err);
+        errorSourceRef.current = 'ws';
+        setBanner(
+          'Invalid stream data',
+          'error',
+          'The block stream sent malformed data. Check Technical Details below.',
+          {
+            component: 'BlockViewer',
+            endpoint: WEBSOCKET_URLS.BLOCK_VIEWER_WEBSOCKET,
+            rawData: event.data,
+            error: err instanceof Error ? err.message : String(err),
+          }
+        );
       }
     };
 
     socket.onerror = (err) => {
+      if (!isMounted) return;
       console.error('WebSocket error:', err);
       setIsConnected(false);
+      setError((prev) => {
+        if (prev) return prev;
+        errorSourceRef.current = 'ws';
+        setErrorSeverity('warning');
+        setErrorHint(
+          'Start the local block WebSocket service to receive live block updates.'
+        );
+        setErrorLine(
+          `WebSocket at ${WEBSOCKET_URLS.BLOCK_VIEWER_WEBSOCKET} is not responding.`
+        );
+        setErrorDetails(undefined);
+        return 'Live stream offline';
+      });
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event: CloseEvent) => {
+      if (!isMounted) return;
       setIsConnected(false);
       console.log('WebSocket disconnected');
+      if (hasConnectedRef.current) {
+        errorSourceRef.current = 'ws';
+        setBanner(
+          'Connection lost',
+          'warning',
+          'Restart the backend service to resume live updates.',
+          undefined,
+          `WebSocket closed (code ${event?.code}: ${event?.reason || 'Connection closed'}).`
+        );
+      }
     };
 
     return () => {
+      isMounted = false;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
       if (socket.readyState === WebSocket.OPEN) {
         socket.close();
       }
@@ -99,8 +242,25 @@ const BlockViewer: React.FC = () => {
 
   if (allBlocks.length === 0) {
     return (
-      <div className="flex items-center justify-center h-50 p-4">
-        <div className="text-white">No blocks available</div>
+      <div className="max-w-screen w-full p-4">
+        <div className="flex flex-wrap items-start justify-between gap-2 mb-4">
+          <h2 className="text-white text-xl font-bold">Block Explorer</h2>
+          {error && (
+            <ContextualError
+              compact
+              align="right"
+              showNodeHealthLink={errorSeverity === 'error'}
+              severity={errorSeverity}
+              message={error}
+              errorLine={errorLine}
+              hint={errorHint}
+              details={errorDetails}
+            />
+          )}
+        </div>
+        <div className="flex items-center justify-center py-12 text-gray-400 text-sm">
+          No blocks available
+        </div>
       </div>
     );
   }
@@ -111,7 +271,29 @@ const BlockViewer: React.FC = () => {
   return (
     <div className="max-w-screen w-full overflow-x-hidden">
       <div className="p-4">
-        <h2 className="text-white text-xl font-bold mb-4">Block Explorer</h2>
+        <div className="flex flex-wrap items-start justify-between gap-2 mb-4">
+          <h2 className="text-white text-xl font-bold">Block Explorer</h2>
+          <div className="flex flex-col items-end gap-2">
+            {lastUpdated && (
+              <div className="flex items-center gap-1.5 text-sm text-gray-500">
+                <Clock className="w-3.5 h-3.5" />
+                <span>Last updated: {lastUpdated}</span>
+              </div>
+            )}
+            {error && (
+              <ContextualError
+                compact
+                align="right"
+                showNodeHealthLink={errorSeverity === 'error'}
+                severity={errorSeverity}
+                message={error}
+                errorLine={errorLine}
+                hint={errorHint}
+                details={errorDetails}
+              />
+            )}
+          </div>
+        </div>
         <div
           className="flex items-end gap-4 overflow-x-auto pb-4"
           style={{

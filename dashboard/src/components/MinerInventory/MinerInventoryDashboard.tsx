@@ -8,6 +8,9 @@ import MinerControls from './MinerControls';
 import { HISTORY_POINTS, REFRESH_INTERVAL } from './Constant';
 import { mapApiToMiner, getAlerts } from './Utils';
 import { UseBitcoinNetworkHashrate } from './UseChainHashrates';
+import ContextualError, {
+  ContextualErrorSeverity,
+} from '../common/ContextualError';
 
 const MAX_HISTORY_POINTS = HISTORY_POINTS;
 const H_PER_EH = 1e18;
@@ -16,6 +19,11 @@ const MinerInventoryDashboard = () => {
   const [miners, setMiners] = useState<Miner[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorSeverity, setErrorSeverity] =
+    useState<ContextualErrorSeverity>('error');
+  const [errorLine, setErrorLine] = useState<string | undefined>(undefined);
+  const [errorHint, setErrorHint] = useState<string | undefined>(undefined);
+  const [errorDetails, setErrorDetails] = useState<unknown>(null);
   const [searchInput, setSearchInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<
@@ -82,23 +90,45 @@ const MinerInventoryDashboard = () => {
 
   const fetchMiners = useCallback(async () => {
     setLoading(true);
-    setError(null);
+    const endpoint = `${API_URLS.MINER_DEVICE_URL}/api/miners`;
     try {
-      const response = await fetch(`${API_URLS.MINER_DEVICE_URL}/api/miners`);
+      const response = await fetch(endpoint);
       if (!response.ok)
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
       const data = await response.json();
       if (data.success && data.miners) {
         setMiners(data.miners.map((m: any) => mapApiToMiner(m)));
         setLastUpdate(new Date());
+        setError(null);
+        setErrorDetails(null);
+        setErrorLine(undefined);
+        setErrorHint(undefined);
       } else if (!data.success) {
         throw new Error(data.error || 'Failed to load miners');
       }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to fetch miners';
+      const isOffline =
+        err instanceof TypeError || /failed to fetch|network/i.test(message);
       console.error('Failed to fetch miners:', err);
-      setError(message);
+      setError(isOffline ? 'Miner backend offline' : message);
+      setErrorSeverity(isOffline ? 'warning' : 'error');
+      setErrorLine(
+        isOffline
+          ? `Could not connect to miner inventory backend at ${endpoint}.`
+          : `Miner API request failed: ${message}`
+      );
+      setErrorHint(
+        isOffline
+          ? 'Start the miner inventory service to discover and monitor ASIC devices.'
+          : 'Check the miner inventory backend logs and LAN connectivity.'
+      );
+      setErrorDetails({
+        component: 'MinerInventoryDashboard',
+        endpoint,
+        error: message,
+      });
     } finally {
       setLoading(false);
     }
@@ -286,9 +316,16 @@ const MinerInventoryDashboard = () => {
           </h1>
 
           {error && (
-            <div className="text-red-400 border border-red-500 px-4 py-3 rounded max-w-md mx-auto mb-4">
-              <strong className="font-bold">Error: </strong>
-              <span className="block sm:inline">{error}</span>
+            <div className="flex justify-center mb-4">
+              <ContextualError
+                compact
+                showNodeHealthLink={errorSeverity === 'error'}
+                severity={errorSeverity}
+                message={error}
+                errorLine={errorLine}
+                hint={errorHint}
+                details={errorDetails}
+              />
             </div>
           )}
 

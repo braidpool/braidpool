@@ -4,6 +4,12 @@ import {
   latestStatsPayload,
 } from '../utils/fetchBlockDetails.js';
 import { fetchAllNodeData } from '../utils/fetchBlockChainInfo.js';
+import {
+  getActiveStreamErrors,
+  getNodeHealthDiagnostics,
+  recordNodeHealthError,
+  setLatestNodeHealthPayload,
+} from '../utils/classifyRpcError.js';
 
 const ALLOWED_RPC_METHODS = new Set([
   'getblock',
@@ -26,6 +32,26 @@ export async function handleWebSocketConnection(ws) {
     ws.send(JSON.stringify(latestStatsPayload));
   }
 
+  const { latestPayload, activeError, logs } = getNodeHealthDiagnostics();
+  if (latestPayload) {
+    ws.send(JSON.stringify(latestPayload));
+  }
+  if (activeError || logs.length > 0) {
+    ws.send(
+      JSON.stringify({
+        type: 'node_health_error',
+        data: {
+          error: activeError,
+          logs,
+        },
+      })
+    );
+  }
+
+  for (const streamError of getActiveStreamErrors()) {
+    ws.send(JSON.stringify(streamError));
+  }
+
   ws.on('message', async (message) => {
     try {
       const data = JSON.parse(message);
@@ -33,8 +59,20 @@ export async function handleWebSocketConnection(ws) {
       if (data.action === 'refresh') {
         try {
           const nodeHealthData = await fetchAllNodeData();
+          setLatestNodeHealthPayload(nodeHealthData);
           ws.send(JSON.stringify(nodeHealthData));
         } catch (err) {
+          const entry = recordNodeHealthError(err, 'refresh');
+          const { logs } = getNodeHealthDiagnostics();
+          ws.send(
+            JSON.stringify({
+              type: 'node_health_error',
+              data: {
+                error: entry,
+                logs,
+              },
+            })
+          );
           ws.send(
             JSON.stringify({
               type: 'error',

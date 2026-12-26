@@ -7,7 +7,7 @@ let lastDifficulty = null;
 let lastDiffTime = 0;
 
 // Broadcasts the network difficulty (in T) to all connected clients.
-export async function fetchHashrateStats(wss) {
+export async function fetchHashrateStats(wss, { onError, onSuccess } = {}) {
   try {
     const now = Date.now();
 
@@ -29,10 +29,12 @@ export async function fetchHashrateStats(wss) {
         client.send(JSON.stringify(payload));
       }
     });
+    onSuccess?.();
   } catch (err) {
     console.error(
       '[WebSocket] Failed to fetch or send difficulty:',
       err.message
     );
+    onError?.(err);
   }
 }

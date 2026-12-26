@@ -1,4 +1,10 @@
-import { render, screen, waitFor, act } from '@testing-library/react';
+import {
+  render,
+  screen,
+  waitFor,
+  act,
+  fireEvent,
+} from '@testing-library/react';
 import { PoolDominance } from '../PoolDominance';
 import { PoolData } from '../../lib/Types';
 import { WEBSOCKET_URLS } from '@/URLs';
@@ -166,6 +172,13 @@ describe('PoolDominance Component', () => {
         'WebSocket error:',
         expect.any(Event)
       );
+      const chip = screen.getByRole('button', { name: /backend offline/i });
+      expect(chip).toBeInTheDocument();
+
+      fireEvent.click(chip);
+      expect(screen.getByText('Error:')).toBeInTheDocument();
+      expect(screen.getByText('Possible fix:')).toBeInTheDocument();
+      expect(screen.getByText('Technical Details')).toBeInTheDocument();
       consoleSpy.mockRestore();
     });
 
@@ -224,6 +237,7 @@ describe('PoolDominance Component', () => {
         'Error parsing websocket message :',
         expect.any(SyntaxError)
       );
+      expect(screen.getByText(/Failed to parse data/i)).toBeInTheDocument();
 
       consoleSpy.mockRestore();
     });

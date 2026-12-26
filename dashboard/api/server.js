@@ -10,6 +10,13 @@ import { fetchBlockDetails } from './utils/fetchBlockDetails.js';
 import { fetchAllNodeData } from './utils/fetchBlockChainInfo.js';
 import { fetchPoolInfo } from './utils/fetchPoolInfo.js';
 import { fetchMempoolStats } from './utils/fetchMempoolStats.js';
+import {
+  clearStreamError,
+  getNodeHealthDiagnostics,
+  recordNodeHealthError,
+  setLatestNodeHealthPayload,
+  setStreamError,
+} from './utils/classifyRpcError.js';
 dotenv.config();
 
 const PORT = process.env.WS_PORT || 5000;
@@ -54,17 +61,67 @@ async function sendDataToClients() {
     });
   }
 }
-async function sendNodeHealthData() {
-  const nodeHealthData = await fetchAllNodeData();
+function broadcastPayload(payload) {
+  const serialized = JSON.stringify(payload);
   wss.clients.forEach((client) => {
     if (client.readyState === client.OPEN) {
-      client.send(JSON.stringify(nodeHealthData));
+      client.send(serialized);
     }
   });
 }
+
+function broadcastNodeHealthEntry(entry) {
+  const { logs } = getNodeHealthDiagnostics();
+  broadcastPayload({
+    type: 'node_health_error',
+    data: {
+      error: entry,
+      logs,
+    },
+  });
+}
+
+function broadcastNodeError(err, method) {
+  const entry = recordNodeHealthError(err, method);
+  broadcastNodeHealthEntry(entry);
+  return entry;
+}
+
+function broadcastStreamError(err, method, source) {
+  const entry = broadcastNodeError(err, method);
+  const errorPayload = {
+    type: 'error',
+    data: {
+      id: entry.id,
+      source,
+      title: entry.message,
+      hint: entry.hint,
+      severity: entry.severity,
+      message: entry.errorLine,
+      timestamp: Date.now(),
+      error: entry.code || 'UNKNOWN_ERROR',
+    },
+  };
+  setStreamError(source, errorPayload);
+  broadcastPayload(errorPayload);
+}
+
+async function sendNodeHealthData() {
+  try {
+    const nodeHealthData = await fetchAllNodeData();
+    setLatestNodeHealthPayload(nodeHealthData);
+    broadcastPayload(nodeHealthData);
+  } catch (err) {
+    broadcastNodeError(err, 'fetchAllNodeData');
+    throw err;
+  }
+}
 async function sendPoolInfo() {
   try {
-    const stats = await fetchPoolInfo();
+    const stats = await fetchPoolInfo({
+      onError: (err) => broadcastStreamError(err, 'fetchPoolInfo', 'pool'),
+      onSuccess: () => clearStreamError('pool'),
+    });
 
     if (stats) {
       const mempoolData = {
@@ -73,40 +130,45 @@ async function sendPoolInfo() {
         time: new Date().toLocaleString(),
       };
 
-      wss.clients.forEach((client) => {
-        if (client.readyState === client.OPEN) {
-          client.send(JSON.stringify(mempoolData));
-        }
-      });
+      broadcastPayload(mempoolData);
     }
   } catch (err) {
     console.error('[Server] fetchPoolStats failed:', err.message);
+    broadcastStreamError(err, 'fetchPoolInfo', 'pool');
   }
 }
 async function sendReward() {
   try {
-    const stats = await fetchReward();
+    let hadError = false;
+    const stats = await fetchReward({
+      onError: (err) => {
+        hadError = true;
+        broadcastStreamError(err, 'fetchReward', 'rewards');
+      },
+      onSuccess: () => clearStreamError('rewards'),
+    });
 
-    if (stats) {
+    if (stats && !hadError) {
       const mempoolData = {
         type: 'reward_update',
         data: stats,
         time: new Date().toLocaleString(),
       };
 
-      wss.clients.forEach((client) => {
-        if (client.readyState === client.OPEN) {
-          client.send(JSON.stringify(mempoolData));
-        }
-      });
+      broadcastPayload(mempoolData);
     }
   } catch (err) {
     console.error('[Server] Rewards failed:', err.message);
+    broadcastStreamError(err, 'fetchReward', 'rewards');
   }
 }
 async function sendMempoolData() {
   try {
-    const stats = await fetchMempoolStats();
+    const stats = await fetchMempoolStats({
+      onError: (err) =>
+        broadcastStreamError(err, 'fetchMempoolStats', 'mempool'),
+      onSuccess: () => clearStreamError('mempool'),
+    });
 
     if (stats) {
       const mempoolData = {
@@ -115,33 +177,42 @@ async function sendMempoolData() {
         time: new Date().toLocaleString(),
       };
 
-      wss.clients.forEach((client) => {
-        if (client.readyState === client.OPEN) {
-          client.send(JSON.stringify(mempoolData));
-        }
-      });
+      broadcastPayload(mempoolData);
     }
   } catch (err) {
     console.error('[Server] fetchMempoolStats failed:', err.message);
+    broadcastStreamError(err, 'fetchMempoolStats', 'mempool');
   }
 }
 
-setInterval(() => {
+function runPollCycle() {
   sendDataToClients().catch((err) =>
     console.error('[Server] sendDataToClients failed:', err)
   );
 
-  fetchBlockDetails(wss).catch((err) =>
-    console.error('[Server] fetchBlockDetails failed:', err)
-  );
+  fetchBlockDetails(wss, {
+    onNodeHealthError: (entry) => broadcastNodeHealthEntry(entry),
+  }).catch((err) => {
+    console.error('[Server] fetchBlockDetails failed:', err);
+    broadcastStreamError(err, 'fetchBlockDetails', 'block_details');
+  });
 
-  fetchHashrateStats(wss).catch((err) =>
-    console.error('[Server] fetchHashrateStats failed:', err)
-  );
+  fetchHashrateStats(wss, {
+    onError: (err) =>
+      broadcastStreamError(err, 'fetchHashrateStats', 'hashrate'),
+    onSuccess: () => clearStreamError('hashrate'),
+  }).catch((err) => {
+    console.error('[Server] fetchHashrateStats failed:', err);
+    broadcastStreamError(err, 'fetchHashrateStats', 'hashrate');
+  });
 
-  fetchLatencyData(wss).catch((err) =>
-    console.error('[Server] fetchLatencyData failed:', err)
-  );
+  fetchLatencyData(wss, {
+    onError: (err) => broadcastStreamError(err, 'fetchLatencyData', 'latency'),
+    onSuccess: () => clearStreamError('latency'),
+  }).catch((err) => {
+    console.error('[Server] fetchLatencyData failed:', err);
+    broadcastStreamError(err, 'fetchLatencyData', 'latency');
+  });
 
   sendReward();
   sendNodeHealthData().catch((err) =>
@@ -149,6 +220,9 @@ setInterval(() => {
   );
   sendPoolInfo();
   sendMempoolData();
-}, 30000); // 30-second interval
+}
+
+runPollCycle();
+setInterval(runPollCycle, 30000); // 30-second interval
 
 console.log(`WebSocket server running on ws://localhost:${PORT}`);

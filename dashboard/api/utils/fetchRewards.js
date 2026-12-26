@@ -2,7 +2,7 @@ import axios from 'axios';
 
 let rewardHistory = [];
 
-export async function fetchReward() {
+export async function fetchReward({ onError, onSuccess } = {}) {
   try {
     const { data: blocks } = await axios.get(
       `${process.env.MEMPOOL_URL}/api/blocks`
@@ -37,9 +37,11 @@ export async function fetchReward() {
     } else {
       console.log('Block already in history, skipping duplicate');
     }
+    onSuccess?.();
     return rewardHistory;
   } catch (err) {
     console.error('Error fetching latest block reward:', err.message);
+    onError?.(err);
     return rewardHistory;
   }
 }
