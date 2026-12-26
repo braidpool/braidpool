@@ -18,6 +18,8 @@ pub const DB_CHANNEL_CAPACITY: usize = 1024;
 /// Maximum number of beads (including orphans) to insert in a single bulk query to limit the memory consumption
 pub const BATCH_INSERT_THRESHOLD: usize = 500;
 pub const FETCH_BEAD_BATCH_SIZE: u32 = 50;
+/// Attempts for one batch insert before its failure is reported to the sender.
+pub const DB_INSERT_RETRIES: u32 = 3;
 //Bulk insertion sub-queries
 const BULK_INSERT_BEADS: &str =
     "INSERT INTO bead (id, hash, nVersion, hashPrevBlock, hashMerkleRoot, nTime, 
@@ -366,6 +368,31 @@ impl DBHandler {
 
         Ok(())
     }
+    /// [`Self::insert_beads_batch`] with a bounded retry. Each attempt is one
+    /// transaction that rolls back on failure.
+    async fn insert_beads_batch_retrying(
+        &self,
+        beads: Vec<BeadInsertData>,
+        orphans: Vec<BeadInsertData>,
+    ) -> Result<(), DBErrors> {
+        let mut attempt = 0;
+        loop {
+            match self
+                .insert_beads_batch(beads.clone(), orphans.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt + 1 >= DB_INSERT_RETRIES => return Err(error),
+                Err(error) => {
+                    let backoff = std::time::Duration::from_millis(100 << attempt);
+                    error!(error = ?error, attempt, ?backoff, "Batch insert failed, retrying");
+                    tokio::time::sleep(backoff).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     //Individual insertion operations
     pub async fn insert_query_handler(&mut self) {
         debug!("Query handler task started");
@@ -376,6 +403,7 @@ impl DBHandler {
                         InsertTupleTypes::InsertBeadsBatch {
                             beads,
                             removed_orphans,
+                            ack,
                         },
                 } => {
                     debug!(
@@ -383,16 +411,15 @@ impl DBHandler {
                         orphan_count = removed_orphans.len(),
                         "Received batch insert request"
                     );
-                    match self.insert_beads_batch(beads, removed_orphans).await {
-                        Ok(_) => {
-                            debug!("Batch insertion completed successfully");
-                        }
-                        Err(error) => {
-                            error!(
-                                error = ?error,
-                                "Failed to insert beads in batch"
-                            );
-                        }
+                    let result = self
+                        .insert_beads_batch_retrying(beads, removed_orphans)
+                        .await;
+                    match &result {
+                        Ok(_) => debug!("Batch insertion completed successfully"),
+                        Err(error) => error!(error = ?error, "Failed to insert beads in batch"),
+                    }
+                    if let Some(ack) = ack {
+                        let _ = ack.send(result);
                     }
                 }
             }

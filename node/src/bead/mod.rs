@@ -1,5 +1,5 @@
 use crate::committed_metadata::CommittedMetadata;
-use crate::ibd_manager::IBD_BATCH_SIZE;
+use crate::sync::IBD_BATCH_SIZE;
 use crate::uncommitted_metadata::UnCommittedMetadata;
 use crate::utils::BeadHash;
 use async_trait::async_trait;
@@ -120,9 +120,12 @@ braidpool_protocol! {
     /// **Variants:**
     /// - `GenesisMismatch`: Genesis beads don't match between peers
     /// - `BeadHashNotFound`: Requested bead hash not found in local store
+    /// - `Syncing`: Responder is still in its own IBD and will not serve its
+    ///   partial braid
     pub enum BeadSyncError {
         GenesisMismatch     = 0,
         BeadHashNotFound    = 1,
+        Syncing             = 2,
     }
 }
 
