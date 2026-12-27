@@ -3529,6 +3529,60 @@ impl ConnectionMapping {
         );
     }
 }
+
+/// Drop guard that ensures `ConnectionMapping::remove_peer` still runs if a
+/// miner connection task panics or is cancelled before reaching normal cleanup.
+struct PeerCleanupGuard {
+    connection_mapping: Arc<RwLock<ConnectionMapping>>,
+    peer_addr: String,
+    active: bool,
+}
+
+impl PeerCleanupGuard {
+    fn new(connection_mapping: Arc<RwLock<ConnectionMapping>>, peer_addr: String) -> Self {
+        Self {
+            connection_mapping,
+            peer_addr,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PeerCleanupGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+
+        if let Ok(mut mapping) = self.connection_mapping.try_write() {
+            warn!(
+                peer = %self.peer_addr,
+                "Connection task ended unexpectedly; cleaned up miner via drop guard"
+            );
+            mapping.remove_peer(&self.peer_addr);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let connection_mapping = Arc::clone(&self.connection_mapping);
+            let peer_addr = std::mem::take(&mut self.peer_addr);
+            warn!(
+                peer = %peer_addr,
+                "Connection task ended unexpectedly while lock held; spawning fallback cleanup task"
+            );
+            handle.spawn(async move {
+                connection_mapping.write().await.remove_peer(&peer_addr);
+            });
+        } else {
+            error!(
+                peer = %self.peer_addr,
+                "Connection task ended unexpectedly while lock held and no Tokio runtime available; miner cleanup skipped"
+            );
+        }
+    }
+}
+
 //Containing all the functionality for a stratum service
 impl Server {
     ///`Spawning` new stratum server along with custom_config or default config .
@@ -3775,22 +3829,26 @@ impl Server {
                          let (downstream_tx,mut downstream_rx) = mpsc::channel(DOWNSTREAM_CHANNEL_CAPACITY);
                          let (control_tx, control_rx) = mpsc::channel(10);
                          //adding the new connection to the connection map
+                         let peer_addr_string = peer_addr.to_string();
+                         let connection_mapping_for_cleanup = Arc::clone(&self.downstream_connection_mapping);
                          self.downstream_connection_mapping
                                     .write()
                                     .await
-                                    .new_connection(peer_addr.to_string(), connection_id, downstream_tx.clone(), control_tx,);
+                                    .new_connection(peer_addr_string.clone(), connection_id, downstream_tx.clone(), control_tx,);
+                         let mut cleanup_guard = PeerCleanupGuard::new(
+                             Arc::clone(&connection_mapping_for_cleanup),
+                             peer_addr_string.clone(),
+                         );
                          info!(
                                     connection_id = %connection_id_hex,
                                     peer = %peer_addr,
                                     "Miner connected"
                                 );
-                         self_.lock().await.downstream_ip = peer_addr.to_string();
+                         self_.lock().await.downstream_ip = peer_addr_string.clone();
 
                          let connection_mapping_clone = Arc::clone(&self.downstream_connection_mapping);
                          let global_job_store_clone = Arc::clone(&global_job_store);
-                         let peer_addr_string = peer_addr.to_string();
 
-                         let connection_mapping_for_cleanup = Arc::clone(&self.downstream_connection_mapping);
                          let audit_dag_clone = audit_dag.clone();
                          let upstream_share_tx_clone = upstream_share_tx.clone();
                          let upstream_configure_tx_clone = upstream_configure_tx.clone();
@@ -3820,6 +3878,7 @@ impl Server {
                                      .write()
                                      .await
                                      .remove_peer(&peer_addr_string);
+                             cleanup_guard.disarm();
 
                                     debug!(
                                         connection_id = %connection_id_hex,
@@ -4104,6 +4163,163 @@ mod test {
         // Allocate again, this should reuse the released prefix
         let (prefix2, _) = mapping.allocate_extranonce2_prefix();
         assert_eq!(prefix1, prefix2, "Should reuse released prefix");
+    }
+
+    fn setup_mapping_with_peer(
+        peer_addr: &str,
+        worker_name: &str,
+    ) -> (Arc<RwLock<ConnectionMapping>>, Vec<u8>) {
+        let mut mapping = ConnectionMapping::new();
+        mapping.set_upstream_extranonce("aabbccdd".to_string(), 8);
+
+        let (prefix_bytes, _) = mapping.allocate_extranonce2_prefix();
+        let prefix_u16 = u16::from_be_bytes([prefix_bytes[0], prefix_bytes[1]]);
+        mapping.register_prefix(peer_addr.to_string(), prefix_u16);
+
+        let (tx, _rx) = mpsc::channel(4);
+        let (control_tx, _control_rx) = mpsc::channel(4);
+        mapping.new_connection(peer_addr.to_string(), 1, tx, control_tx);
+        mapping.register_worker(peer_addr.to_string(), worker_name.to_string());
+
+        (Arc::new(RwLock::new(mapping)), prefix_bytes)
+    }
+
+    #[tokio::test]
+    async fn test_peer_cleanup_guard_cleans_up_on_panic() {
+        let peer = "127.0.0.1:4001";
+        let healthy_peer = "127.0.0.1:4099";
+        let worker1 = "worker_panic_1";
+        let worker2 = "worker_panic_2";
+        let healthy_worker = "worker_healthy";
+        let (mapping, prefix_bytes) = setup_mapping_with_peer(peer, worker1);
+
+        // Add a second worker on the same peer and a separate healthy peer
+        {
+            let mut m = mapping.write().await;
+            m.register_worker(peer.to_string(), worker2.to_string());
+
+            let (healthy_prefix, _) = m.allocate_extranonce2_prefix();
+            let healthy_prefix_u16 = u16::from_be_bytes([healthy_prefix[0], healthy_prefix[1]]);
+            m.register_prefix(healthy_peer.to_string(), healthy_prefix_u16);
+            let (tx, _rx) = mpsc::channel(4);
+            let (control_tx, _control_rx) = mpsc::channel(4);
+            m.new_connection(healthy_peer.to_string(), 2, tx, control_tx);
+            m.register_worker(healthy_peer.to_string(), healthy_worker.to_string());
+        }
+
+        let guard = PeerCleanupGuard::new(Arc::clone(&mapping), peer.to_string());
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("simulated handle_connection panic");
+        });
+
+        let join_err = handle.await.expect_err("spawned task should panic");
+        assert!(join_err.is_panic());
+
+        let mut guard_map = mapping.write().await;
+        // Panicked peer and all its workers are cleaned up
+        assert!(!guard_map.downstream_channel_mapping.contains_key(peer));
+        assert!(guard_map.get_peer_for_worker(worker1).is_none());
+        assert!(guard_map.get_peer_for_worker(worker2).is_none());
+        assert!(!guard_map.assigned_prefixes.contains_key(peer));
+
+        // Healthy peer remains untouched
+        assert!(guard_map
+            .downstream_channel_mapping
+            .contains_key(healthy_peer));
+        assert_eq!(
+            guard_map.get_peer_for_worker(healthy_worker),
+            Some(&healthy_peer.to_string())
+        );
+        assert!(guard_map.assigned_prefixes.contains_key(healthy_peer));
+
+        let stats = guard_map.get_prefix_stats();
+        assert_eq!(stats.total_assigned, 1);
+        assert_eq!(stats.available_for_reuse, 1);
+
+        let (reused_prefix, _) = guard_map.allocate_extranonce2_prefix();
+        assert_eq!(reused_prefix, prefix_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_peer_cleanup_guard_cleans_up_on_task_cancel() {
+        let peer = "127.0.0.1:4002";
+        let worker = "worker_cancel";
+        let (mapping, prefix_bytes) = setup_mapping_with_peer(peer, worker);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let guard = PeerCleanupGuard::new(Arc::clone(&mapping), peer.to_string());
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        started_rx.await.expect("spawned task should start");
+        handle.abort();
+
+        let join_err = handle.await.expect_err("spawned task should be cancelled");
+        assert!(join_err.is_cancelled());
+
+        let mut guard_map = mapping.write().await;
+        assert!(!guard_map.downstream_channel_mapping.contains_key(peer));
+        assert!(guard_map.get_peer_for_worker(worker).is_none());
+        assert!(!guard_map.assigned_prefixes.contains_key(peer));
+
+        let stats = guard_map.get_prefix_stats();
+        assert_eq!(stats.total_assigned, 0);
+        assert_eq!(stats.available_for_reuse, 1);
+
+        let (reused_prefix, _) = guard_map.allocate_extranonce2_prefix();
+        assert_eq!(reused_prefix, prefix_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_peer_cleanup_guard_fallback_when_lock_held() {
+        let peer = "127.0.0.1:4003";
+        let worker = "worker_contended";
+        let (mapping, prefix_bytes) = setup_mapping_with_peer(peer, worker);
+
+        // Hold a read lock so Drop::drop's try_write() fails and spawns fallback cleanup
+        let read_guard = mapping.read().await;
+
+        let guard = PeerCleanupGuard::new(Arc::clone(&mapping), peer.to_string());
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("simulated panic while ConnectionMapping lock is held");
+        });
+
+        let join_err = handle.await.expect_err("spawned task should panic");
+        assert!(join_err.is_panic());
+
+        // Still present while read lock is held
+        assert!(read_guard.downstream_channel_mapping.contains_key(peer));
+        drop(read_guard);
+
+        // Wait for the spawned fallback cleanup task to acquire the write lock and run
+        for _ in 0..100 {
+            if !mapping
+                .read()
+                .await
+                .downstream_channel_mapping
+                .contains_key(peer)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut guard_map = mapping.write().await;
+        assert!(!guard_map.downstream_channel_mapping.contains_key(peer));
+        assert!(guard_map.get_peer_for_worker(worker).is_none());
+        assert!(!guard_map.assigned_prefixes.contains_key(peer));
+
+        let stats = guard_map.get_prefix_stats();
+        assert_eq!(stats.total_assigned, 0);
+        assert_eq!(stats.available_for_reuse, 1);
+
+        let (reused_prefix, _) = guard_map.allocate_extranonce2_prefix();
+        assert_eq!(reused_prefix, prefix_bytes);
     }
 
     #[test]
