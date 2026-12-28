@@ -1094,6 +1094,78 @@ where
         self.0.notification(n)
     }
 }
+
+/// Rejects requests whose `Origin` header is not a loopback address.
+///
+/// Browsers send `Origin` on every WebSocket handshake and cross-site POST, so this stops a web
+/// page open in the operator's browser from calling the RPC. Clients that send no `Origin`
+/// (the CLI, curl) are let through.
+#[derive(Clone)]
+struct LoopbackOriginLayer;
+
+impl<S> tower::Layer<S> for LoopbackOriginLayer {
+    type Service = LoopbackOrigin<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        LoopbackOrigin { inner }
+    }
+}
+
+#[derive(Clone)]
+struct LoopbackOrigin<S> {
+    inner: S,
+}
+
+impl<S, B> tower::Service<jsonrpsee::server::HttpRequest<B>> for LoopbackOrigin<S>
+where
+    S: tower::Service<
+        jsonrpsee::server::HttpRequest<B>,
+        Response = jsonrpsee::server::HttpResponse,
+    >,
+{
+    type Response = jsonrpsee::server::HttpResponse;
+    type Error = S::Error;
+    type Future = futures::future::Either<
+        S::Future,
+        futures::future::Ready<Result<jsonrpsee::server::HttpResponse, S::Error>>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: jsonrpsee::server::HttpRequest<B>) -> Self::Future {
+        let allowed = match request.headers().get("origin") {
+            None => true,
+            Some(origin) => origin.to_str().is_ok_and(is_loopback_origin),
+        };
+        if allowed {
+            futures::future::Either::Left(self.inner.call(request))
+        } else {
+            futures::future::Either::Right(futures::future::ready(Ok(
+                jsonrpsee::server::http::response::denied(),
+            )))
+        }
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 //server building
 //running a server in seperate spawn event
 pub async fn run_rpc_server(
@@ -1109,8 +1181,29 @@ pub async fn run_rpc_server(
     //Initializing the middleware
     let rpc_middleware =
         jsonrpsee::server::middleware::rpc::RpcServiceBuilder::new().layer_fn(LoggingMiddleware);
+    // The RPC has no authentication, so a loopback-bound server must only answer local
+    // clients: a foreign Host header means DNS rebinding, a foreign Origin means another site.
+    let loopback_only = bind_address
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback());
+    let host_filter = if loopback_only {
+        let local_hosts = ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"];
+        Some(
+            jsonrpsee::server::middleware::http::HostFilterLayer::new(local_hosts).map_err(
+                |e| {
+                    error!(error = %e, "Failed to build RPC host filter");
+                },
+            )?,
+        )
+    } else {
+        None
+    };
+    let http_middleware = tower::ServiceBuilder::new()
+        .option_layer(host_filter)
+        .option_layer(loopback_only.then_some(LoopbackOriginLayer));
     //building the context/server supporting the http transport and ws
     let server = jsonrpsee::server::Server::builder()
+        .set_http_middleware(http_middleware)
         .set_rpc_middleware(rpc_middleware)
         .build(bind_address)
         .await

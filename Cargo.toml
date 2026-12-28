@@ -38,6 +38,7 @@ rand = "0.8"
 libp2p = { version = "0.55.0", features = ["identify", "quic", "tokio","ping","macros","kad","dns","request-response","floodsub"] }
 toml = "0.8.22"
 jsonrpsee = {version = "0.25.1",features = ["full"]}
+tower = { version = "0.5", features = ["util"] }
 async-trait = "0.1.88"
 sqlx = {version="0.8.6",features=[ "sqlite",
   "macros",
