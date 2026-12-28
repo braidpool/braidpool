@@ -533,16 +533,147 @@ fn test_bead_hashes_length_over_the_cap_is_refused() {
 }
 
 #[test]
-fn test_bead_hashes_longer_than_a_request_still_decode() {
-    use bitcoin::consensus::encode::{deserialize, VarInt};
+fn test_a_full_hash_page_still_decodes() {
+    use crate::sync::IBD_HASH_PAGE_MAX;
 
-    // A GetBeadsAfter answer can list the whole braid, so it may hold more hashes
-    // than fit in a request and still has to decode.
-    let count = MAX_BEAD_SYNC_REQUEST_BYTES as usize / 32 + 1;
-    let mut bytes = Vec::new();
-    VarInt(count as u64).consensus_encode(&mut bytes).unwrap();
-    bytes.resize(bytes.len() + count * 32, 0);
+    // `GetBeadsAfter` answers with up to a page of hashes, and all of it must decode.
+    let page = BeadHashes(vec![
+        BeadHash::from_byte_array([0u8; 32]);
+        IBD_HASH_PAGE_MAX
+    ]);
+    let hashes = deserialize::<BeadHashes>(&serialize(&page)).expect("a full page must decode");
+    assert_eq!(hashes, page);
+}
 
-    let hashes = deserialize::<BeadHashes>(&bytes).expect("a long sync answer must decode");
-    assert_eq!(hashes.len(), count);
+#[test]
+fn test_codec_does_not_write_a_request_over_the_cap() {
+    let hashes =
+        vec![BeadHash::from_byte_array([0u8; 32]); MAX_BEAD_SYNC_REQUEST_BYTES as usize / 32];
+    let protocol = libp2p::StreamProtocol::new("/braidpool/1.0.0");
+    let mut written = futures::io::Cursor::new(Vec::new());
+
+    let err = block_on(BeadCodec::default().write_request(
+        &protocol,
+        &mut written,
+        BeadRequest::GetBeads(BeadHashes(hashes)),
+    ))
+    .expect_err("a request over the cap must not be sent");
+
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(
+        written.into_inner().is_empty(),
+        "nothing may reach the wire"
+    );
+}
+
+fn maximal_bead() -> Bead {
+    use crate::committed_metadata::{
+        MAX_MINER_IP_LEN, MAX_PARENTS_PER_BEAD, MAX_PAYOUT_ADDRESS_LEN, MAX_TXIDS_PER_BEAD,
+    };
+
+    let mut bead = emit_bead();
+    // The default signature is a 72-byte DER signature, the longest there is.
+    bead.uncommitted_metadata = UnCommittedMetadata::default();
+    let base = bead.committed_metadata.clone();
+    bead.committed_metadata = CommittedMetadata {
+        transaction_ids: crate::committed_metadata::TxIdVec(vec![
+            Txid::all_zeros();
+            MAX_TXIDS_PER_BEAD
+        ]),
+        parents: vec![BlockHash::all_zeros(); MAX_PARENTS_PER_BEAD],
+        parent_bead_timestamps: TimeVec(vec![Time::MIN; MAX_PARENTS_PER_BEAD]),
+        payout_address: "b".repeat(MAX_PAYOUT_ADDRESS_LEN),
+        miner_ip: "1".repeat(MAX_MINER_IP_LEN),
+        comm_pub_key: bitcoin::PublicKey::new_uncompressed(base.comm_pub_key.inner),
+        ..base
+    };
+    bead
+}
+
+#[test]
+fn test_a_maximal_honest_bead_fits_max_bead_size() {
+    use super::MAX_BEAD_SIZE;
+
+    let bead = maximal_bead();
+    let bytes = serialize(&bead);
+
+    assert_eq!(bytes.len() as u64, MAX_BEAD_SIZE);
+    assert_eq!(deserialize::<Bead>(&bytes).unwrap(), bead);
+}
+
+#[test]
+fn test_per_bead_counts_over_the_cap_are_refused_before_reading() {
+    use crate::committed_metadata::{MAX_PARENTS_PER_BEAD, MAX_TXIDS_PER_BEAD};
+    use bitcoin::consensus::encode::VarInt;
+
+    let refused = |err: DeserializeError| matches!(err, DeserializeError::Io(ref e) if e.kind() == bitcoin::io::ErrorKind::InvalidData);
+
+    // Nothing follows the count, so a decoder that trusted it would hit the end
+    // of the input instead of refusing the count itself.
+    let txids = serialize(&(MAX_TXIDS_PER_BEAD as u64 + 1));
+    assert!(refused(
+        deserialize::<crate::committed_metadata::TxIdVec>(&txids).unwrap_err()
+    ));
+    let txids_at_cap = serialize(&(MAX_TXIDS_PER_BEAD as u64));
+    assert!(!refused(
+        deserialize::<crate::committed_metadata::TxIdVec>(&txids_at_cap).unwrap_err()
+    ));
+
+    let times = serialize(&(MAX_PARENTS_PER_BEAD as u64 + 1));
+    assert!(refused(deserialize::<TimeVec>(&times).unwrap_err()));
+
+    let mut parents = serialize(&0u64);
+    VarInt(MAX_PARENTS_PER_BEAD as u64 + 1)
+        .consensus_encode(&mut parents)
+        .unwrap();
+    assert!(refused(
+        deserialize::<CommittedMetadata>(&parents).unwrap_err()
+    ));
+}
+
+#[test]
+fn test_signature_longer_than_a_der_signature_is_refused() {
+    use crate::uncommitted_metadata::MAX_SIGNATURE_STR_LEN;
+    use bitcoin::consensus::encode::VarInt;
+
+    let mut bytes = serialize(&0u64);
+    bytes.extend(serialize(&0u64));
+    bytes.extend(serialize(&Time::MIN.to_consensus_u32()));
+    VarInt(MAX_SIGNATURE_STR_LEN as u64 + 1)
+        .consensus_encode(&mut bytes)
+        .unwrap();
+    let err = deserialize::<UnCommittedMetadata>(&bytes).unwrap_err();
+    assert!(
+        matches!(err, DeserializeError::Io(ref e) if e.kind() == bitcoin::io::ErrorKind::InvalidData),
+        "expected the bound error, not running out of input: {err:?}"
+    );
+}
+
+#[test]
+fn test_response_at_the_byte_bound_is_read_and_one_byte_over_is_refused() {
+    use futures::io::AsyncReadExt;
+
+    // A valid empty response padded to the given size, without holding the
+    // padding in memory.
+    let stream = |total: u64| {
+        let mut prefix = Vec::new();
+        BeadResponse::Beads(Beads(Vec::new()))
+            .consensus_encode(&mut prefix)
+            .unwrap();
+        let pad = total - prefix.len() as u64;
+        futures::io::AllowStdIo::new(Cursor::new(prefix)).chain(futures::io::repeat(0).take(pad))
+    };
+    let protocol = libp2p::StreamProtocol::new("/braidpool/1.0.0");
+    let mut codec = BeadCodec::default();
+
+    let at_bound =
+        block_on(codec.read_response(&protocol, &mut stream(MAX_BEAD_SYNC_RESPONSE_BYTES)))
+            .expect("a response at the bound is read");
+    assert_eq!(at_bound, BeadResponse::Beads(Beads(Vec::new())));
+
+    // The prefix still decodes, so only the size check can refuse this.
+    let err =
+        block_on(codec.read_response(&protocol, &mut stream(MAX_BEAD_SYNC_RESPONSE_BYTES + 1)))
+            .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
 }

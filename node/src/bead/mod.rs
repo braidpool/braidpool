@@ -1,13 +1,15 @@
-use crate::committed_metadata::CommittedMetadata;
-use crate::sync::IBD_BATCH_SIZE;
-use crate::uncommitted_metadata::UnCommittedMetadata;
+use crate::committed_metadata::{
+    CommittedMetadata, MAX_MINER_IP_LEN, MAX_PARENTS_PER_BEAD, MAX_PAYOUT_ADDRESS_LEN,
+    MAX_TXIDS_PER_BEAD,
+};
+use crate::sync::{IBD_BATCH_SIZE, IBD_HASH_PAGE_MAX};
+use crate::uncommitted_metadata::{UnCommittedMetadata, MAX_SIGNATURE_STR_LEN};
 use crate::utils::BeadHash;
 use async_trait::async_trait;
 use bitcoin::block::Header as BlockHeader;
 use bitcoin::block::Version as BlockVersion;
 use bitcoin::consensus::encode::Decodable;
 use bitcoin::consensus::encode::Encodable;
-use bitcoin::consensus::encode::MAX_VEC_SIZE;
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
 use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -129,19 +131,45 @@ braidpool_protocol! {
     }
 }
 
-/// Largest bead sync request a peer may send, in bytes (32,768 hashes).
+/// Largest bead sync request a peer may send, in bytes (32,767 hashes).
 pub const MAX_BEAD_SYNC_REQUEST_BYTES: u64 = 1024 * 1024;
 
-/// Largest bead sync response a peer may send, in bytes. A coarse ceiling of one
-/// IBD batch at `MAX_VEC_SIZE` per bead; nothing below this bounds a single bead.
-pub const MAX_BEAD_SYNC_RESPONSE_BYTES: u64 = IBD_BATCH_SIZE as u64 * MAX_VEC_SIZE as u64;
+/// Largest encoded bead an honest node can produce, in bytes: the sum of each
+/// field's largest consensus encoding.
+///
+/// - block header: 80
+/// - transaction_ids: u64 count + 32 per txid, up to `MAX_TXIDS_PER_BEAD`
+/// - parents: 3-byte varint + 32 per parent, up to `MAX_PARENTS_PER_BEAD`
+/// - parent_bead_timestamps: u64 count + 4 per parent
+/// - payout_address and miner_ip: 1-byte length + their length caps
+/// - start_timestamp, min_target, weak_target: 4 each
+/// - comm_pub_key: 1-byte length + 65 (uncompressed key)
+/// - extra_nonce_1, extra_nonce_2: 8 each; broadcast_timestamp: 4
+/// - signature: 1-byte length + `MAX_SIGNATURE_STR_LEN`
+pub const MAX_BEAD_SIZE: u64 = (80
+    + (8 + 32 * MAX_TXIDS_PER_BEAD)
+    + (3 + 32 * MAX_PARENTS_PER_BEAD)
+    + (8 + 4 * MAX_PARENTS_PER_BEAD)
+    + (1 + MAX_PAYOUT_ADDRESS_LEN)
+    + (1 + MAX_MINER_IP_LEN)
+    + 4 * 3
+    + (1 + 65)
+    + (8 + 8 + 4)
+    + (1 + MAX_SIGNATURE_STR_LEN)) as u64;
+
+/// Bytes a response adds around its payload: the opcode and a 5-byte varint count.
+const SYNC_RESPONSE_FRAMING: u64 = 6;
+
+/// Largest bead sync response a peer may send, in bytes: one IBD batch of
+/// maximal beads plus framing. An honest response never exceeds it.
+pub const MAX_BEAD_SYNC_RESPONSE_BYTES: u64 =
+    IBD_BATCH_SIZE as u64 * MAX_BEAD_SIZE + SYNC_RESPONSE_FRAMING;
 
 /// The most bead hashes one message can carry.
 ///
-/// `BeadHashes` is also the answer to `GetBeadsAfter`, which lists every hash after
-/// the requester's tips and can be the whole braid, so this follows the response
-/// byte cap. A request is still held to its own byte cap by `read_bounded`.
-pub const MAX_BEAD_HASHES_PER_MESSAGE: usize = (MAX_BEAD_SYNC_RESPONSE_BYTES / 32) as usize;
+/// The longest honest list is a full `GetBeadsAfter` page, and the sync engine
+/// already drops a peer that sends more than that.
+pub const MAX_BEAD_HASHES_PER_MESSAGE: usize = IBD_HASH_PAGE_MAX;
 
 /// The most beads a node puts in one sync response.
 ///

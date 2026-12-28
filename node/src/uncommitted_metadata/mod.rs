@@ -1,3 +1,4 @@
+use crate::committed_metadata::decode_bounded_string;
 use bitcoin::absolute::Time;
 use bitcoin::consensus::encode::Decodable;
 use bitcoin::consensus::encode::Encodable;
@@ -8,6 +9,12 @@ use bitcoin::EcdsaSighashType;
 use core::str::FromStr;
 use serde::Deserialize;
 use serde::Serialize;
+
+/// Longest signature string a bead may carry.
+///
+/// A DER ECDSA signature is at most 72 bytes and the sighash type adds one, so
+/// the hex form is at most 73 * 2 characters.
+pub const MAX_SIGNATURE_STR_LEN: usize = 146;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnCommittedMetadata {
@@ -56,7 +63,12 @@ impl Decodable for UnCommittedMetadata {
                     "invalid broadcast_timestamp in UnCommittedMetadata",
                 ))
             })?;
-        let signature = Signature::from_str(&String::consensus_decode(r)?).map_err(|_| {
+        let signature_str = decode_bounded_string(
+            r,
+            MAX_SIGNATURE_STR_LEN,
+            "signature is longer than any DER signature",
+        )?;
+        let signature = Signature::from_str(&signature_str).map_err(|_| {
             Error::from(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid signature in UnCommittedMetadata",
