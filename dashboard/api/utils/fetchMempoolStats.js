@@ -1,28 +1,8 @@
 import axios from 'axios';
 
 async function getBlockFeeCurrencyRates() {
-  try {
-    const [usdRes, eurRes, jpyRes] = await Promise.all([
-      axios.get(
-        `${process.env.BITCOIN_PRICE_URL}USD${process.env.BITCOIN_PRICE_URL_SUFFIX}`
-      ),
-      axios.get(
-        `${process.env.BITCOIN_PRICE_URL}EUR${process.env.BITCOIN_PRICE_URL_SUFFIX}`
-      ),
-      axios.get(
-        `${process.env.BITCOIN_PRICE_URL}JPY${process.env.BITCOIN_PRICE_URL_SUFFIX}`
-      ),
-    ]);
-
-    return {
-      USD: parseFloat(usdRes.data.data.amount),
-      EUR: parseFloat(eurRes.data.data.amount),
-      JPY: parseFloat(jpyRes.data.data.amount),
-    };
-  } catch (err) {
-    console.error('[getBlockFeeCurrencyRates] Failed:', err.message);
-    throw err;
-  }
+  const { data } = await axios.get(`${process.env.MEMPOOL_URL}/api/v1/prices`);
+  return { USD: data.USD, EUR: data.EUR, JPY: data.JPY };
 }
 
 export async function fetchMempoolStats() {
@@ -57,17 +37,10 @@ export async function fetchMempoolStats() {
     const { fastestFee, halfHourFee, hourFee, economyFee, minimumFee } =
       feesRes.data;
 
-    const btcPriceUSD = btcRates['USD'];
-
-    const convertFee = (sats) => {
-      const feeBtc = sats / 1e8;
-      const feeUsd = feeBtc * btcPriceUSD;
-      return {
-        sats_per_vbyte: sats,
-        fee_btc: feeBtc,
-        fee_usd: feeUsd,
-      };
-    };
+    const convertFee = (sats) => ({
+      sats_per_vbyte: sats,
+      fee_btc: sats / 1e8,
+    });
 
     const blockFeesArray = blockfeesRes.data;
     const latestBlockFeeRaw =
@@ -95,7 +68,6 @@ export async function fetchMempoolStats() {
         count,
         vsize,
         total_fee_btc: total_fee / 1e8,
-        total_fee_usd: (total_fee / 1e8) * btcPriceUSD,
       },
       next_block_fees: convertFee(fastestFee),
       fees: {
@@ -105,7 +77,7 @@ export async function fetchMempoolStats() {
         economy: convertFee(economyFee),
         minimum: convertFee(minimumFee),
       },
-      btc_price_usd: btcPriceUSD,
+      currency_rates: btcRates,
       fee_distribution: feeDistribution,
       block_fee_history: blockfeeHistory,
     };
