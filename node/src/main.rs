@@ -1066,6 +1066,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let mut ibd_inflight: Option<(PeerId, libp2p::request_response::OutboundRequestId)> =
                 None;
             let mut ibd_initiated = false;
+            let mut peer_maintenance = tokio::time::interval(Duration::from_secs(60));
             'swarm: loop {
                 let mut sync_event: Option<SyncEvent> = None;
                 tokio::select! {
@@ -1115,6 +1116,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                  continue;
                              }
                               debug!(source = ?message.source, size_bytes = %message.data.len(), "Floodsub bead received");
+                              peer_manager_arc.write().await.mark_message(&message.source);
                               match deserialize::<Bead>(&message.data) {
                                   Ok(bead) => {
                                       let outcome = {
@@ -1313,6 +1315,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               request_response::Event::Message { peer, message, connection_id },
                           )) => {
                               debug!(peer = %peer, connection = ?connection_id, "Bead sync message received");
+                              peer_manager_arc.write().await.mark_message(&peer);
                               match message {
                                   request_response::Message::Request { request, channel, .. } => {
                                     // Refusing to offer beads if not synced .
@@ -1453,6 +1456,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                           }
                       }
 
+                  }
+                  _ = peer_maintenance.tick()=>{
+                      let evicted = peer_manager_arc.write().await.maintenance();
+                      for peer in evicted {
+                          info!(peer = %peer, "Evicting peer");
+                          let _ = swarm.disconnect_peer_id(peer);
+                      }
                   }
                   Some(swarm_command) = swarm_command_receiver.recv()=>{
                       match swarm_command{

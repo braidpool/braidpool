@@ -75,8 +75,8 @@ pub struct PeerManager {
     min_acceptable_score: f64,
     /// Score penalty for idle peers (per second)
     idle_penalty: f64,
-    /// Score bonus for low-latency peers
-    latency_bonus_factor: f64,
+    /// last time maintenance ran
+    last_maintenance: Instant,
 }
 
 impl PeerManager {
@@ -88,7 +88,7 @@ impl PeerManager {
             max_peers,
             min_acceptable_score: -100.0,
             idle_penalty: 0.1,
-            latency_bonus_factor: 10.0,
+            last_maintenance: Instant::now(),
         }
     }
 
@@ -123,15 +123,6 @@ impl PeerManager {
     pub fn update_latency(&mut self, peer_id: &PeerId, rtt: Duration) {
         if let Some(peer) = self.peers.get_mut(peer_id) {
             peer.latency = Some(rtt);
-
-            // Adjust score based on latency - lower latency gives higher score
-            let latency_ms = rtt.as_millis() as f64;
-            if latency_ms > 0.0 {
-                // Bonus for low-latency peers, penalty for high-latency ones
-                let latency_score = self.latency_bonus_factor / latency_ms;
-                peer.score += latency_score;
-            }
-
             peer.last_ping = Some(Instant::now());
         }
     }
@@ -140,9 +131,6 @@ impl PeerManager {
     pub fn mark_message(&mut self, peer_id: &PeerId) {
         if let Some(peer) = self.peers.get_mut(peer_id) {
             peer.last_message_time = Instant::now();
-
-            // Small bonus for activity
-            self.update_score(peer_id, 0.5);
         }
     }
 
@@ -365,9 +353,12 @@ impl PeerManager {
         )
     }
 
-    /// Periodic maintenance task to update peer scores and evict peers if needed
-    pub fn maintenance(&mut self) {
+    /// Periodic maintenance task to update peer scores and evict peers if needed.
+    /// Hands back the evicted peers so the caller can disconnect them.
+    pub fn maintenance(&mut self) -> Vec<PeerId> {
         let now = Instant::now();
+        let since_last_maintenance = now.duration_since(self.last_maintenance);
+        self.last_maintenance = now;
 
         // Update scores based on idle time
         for (_id, info) in self.peers.iter_mut() {
@@ -375,7 +366,10 @@ impl PeerManager {
                 continue;
             }
 
-            let idle_time = now.duration_since(info.last_message_time);
+            // don't charge idle time the last run already counted
+            let idle_time = now
+                .duration_since(info.last_message_time)
+                .min(since_last_maintenance);
             let idle_seconds = idle_time.as_secs() as f64;
 
             // Apply idle penalty
@@ -384,14 +378,17 @@ impl PeerManager {
         }
 
         // Evict peers if we're over the limit
+        let mut evicted = Vec::new();
         if self.connected_peers.len() > self.max_peers {
-            let to_evict = self.get_eviction_candidates();
             let num_to_evict = self.connected_peers.len() - self.max_peers;
+            evicted = self.get_eviction_candidates();
+            evicted.truncate(num_to_evict);
 
-            for id in to_evict.iter().take(num_to_evict) {
+            for id in &evicted {
                 self.remove_peer(id);
             }
         }
+        evicted
     }
 
     /// Update the peer's score due to an invalid bead from the peer
@@ -470,5 +467,56 @@ mod tests {
 
         // Should select peer3 (highest score) and either peer1 or peer2 (different geo group)
         assert!(top_peers.contains(&peer3));
+    }
+
+    #[test]
+    fn test_pings_and_messages_do_not_raise_score() {
+        let mut manager = PeerManager::new(10);
+        let peer = generate_peer_id();
+        manager.add_peer(peer, false, None);
+        let initial = manager.peers[&peer].score;
+
+        for _ in 0..1000 {
+            manager.update_latency(&peer, Duration::from_millis(1));
+            manager.mark_message(&peer);
+        }
+        assert_eq!(manager.peers[&peer].score, initial);
+    }
+
+    #[test]
+    fn test_maintenance_evicts_lowest_scoring_peer_over_limit() {
+        let mut manager = PeerManager::new(1);
+        let good = generate_peer_id();
+        let bad = generate_peer_id();
+        manager.add_peer(good, false, None);
+        manager.add_peer(bad, false, None);
+        manager.update_score(&bad, -500.0);
+
+        assert_eq!(manager.maintenance(), vec![bad]);
+        assert_eq!(manager.num_connected_peers(), 1);
+        assert!(manager.peers[&good].connected);
+        assert!(!manager.peers[&bad].connected);
+
+        // under the limit now, nobody else goes
+        assert!(manager.maintenance().is_empty());
+    }
+
+    #[test]
+    fn test_idle_penalty_is_not_charged_twice() {
+        let mut manager = PeerManager::new(10);
+        let peer = generate_peer_id();
+        manager.add_peer(peer, false, None);
+        let start = manager.peers[&peer].score;
+        let idle_since = Instant::now() - Duration::from_secs(60);
+        manager.peers.get_mut(&peer).unwrap().last_message_time = idle_since;
+        manager.last_maintenance = idle_since;
+
+        manager.maintenance();
+        let after_first = manager.peers[&peer].score;
+        assert_eq!(start - after_first, 60.0 * manager.idle_penalty);
+
+        // no time passed, so nothing new to charge
+        manager.maintenance();
+        assert_eq!(manager.peers[&peer].score, after_first);
     }
 }
