@@ -11,7 +11,7 @@ use libp2p::{
     kad::{self, Mode, QueryResult},
     ping, request_response,
     swarm::SwarmEvent,
-    PeerId,
+    PeerId, Swarm,
 };
 use node::audit;
 use node::db::db_handlers::fetch_beads_in_batch;
@@ -54,6 +54,18 @@ use behaviour::{BraidPoolBehaviour, BraidPoolBehaviourEvent};
 use crate::behaviour::KADPROTOCOLNAME;
 /// Minimum number of connected peers before IBD is triggered.
 const MIN_PEERS_FOR_IBD: usize = 1;
+
+// floodsub redials anything left in its partial view, so drop it from there first
+fn evict_peer(swarm: &mut Swarm<BraidPoolBehaviour>, peer: PeerId) {
+    info!(peer = %peer, "Evicting peer");
+    swarm
+        .behaviour_mut()
+        .bead_announce
+        .remove_node_from_partial_view(&peer);
+    if swarm.disconnect_peer_id(peer).is_err() {
+        warn!(peer = %peer, "disconnect_peer_id returned Err; peer may already be disconnected");
+    }
+}
 //boot nodes peerIds
 const BOOTNODES: [&str; 1] = ["12D3KooWG9z8TziaNuYyEcc9FeUC3FTtrEf2XSnSdDpLvx4Jh2w3"];
 //dns NS
@@ -1137,12 +1149,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                           }
                                       }
                                       if added > 0 || invalid > 0 {
-                                          let mut peer_manager = peer_manager_arc.write().await;
-                                          for _ in 0..invalid {
-                                              peer_manager.penalize_for_invalid_bead(&message.source);
+                                          let mut evict = false;
+                                          {
+                                              let mut peer_manager = peer_manager_arc.write().await;
+                                              for _ in 0..invalid {
+                                                  evict |= peer_manager.penalize_for_invalid_bead(&message.source);
+                                              }
+                                              if added > 0 && !evict {
+                                                  peer_manager.update_score(&message.source, added as f64);
+                                              }
                                           }
-                                          if added > 0 {
-                                              peer_manager.update_score(&message.source, added as f64);
+                                          if evict {
+                                              evict_peer(&mut swarm, message.source);
                                           }
                                       }
                                       if added > 0 {
@@ -1460,8 +1478,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                   _ = peer_maintenance.tick()=>{
                       let evicted = peer_manager_arc.write().await.maintenance();
                       for peer in evicted {
-                          info!(peer = %peer, "Evicting peer");
-                          let _ = swarm.disconnect_peer_id(peer);
+                          evict_peer(&mut swarm, peer);
                       }
                   }
                   Some(swarm_command) = swarm_command_receiver.recv()=>{
@@ -1589,16 +1606,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 });
                             }
                             SyncAction::PenalizePeer { peer } => {
-                                peer_manager_arc
+                                let evict = peer_manager_arc
                                     .write()
                                     .await
                                     .penalize_for_invalid_bead(&peer);
+                                if evict {
+                                    evict_peer(&mut swarm, peer);
+                                }
                             }
                             SyncAction::DisconnectPeer { peer } => {
                                 ibd_inflight = None;
-                                if swarm.disconnect_peer_id(peer).is_err() {
-                                    warn!(peer = %peer, "disconnect_peer_id returned Err; peer may already be disconnected");
-                                }
+                                evict_peer(&mut swarm, peer);
                             }
                             SyncAction::ScheduleRetry { after } => {
                                 let sender = swarm_command_sender.clone();

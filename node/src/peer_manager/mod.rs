@@ -71,8 +71,6 @@ pub struct PeerManager {
     connected_peers: HashSet<PeerId>,
     /// Maximum number of peers to maintain
     max_peers: usize,
-    /// Minimum acceptable peer score
-    min_acceptable_score: f64,
     /// Score penalty for idle peers (per second)
     idle_penalty: f64,
     /// last time maintenance ran
@@ -86,7 +84,6 @@ impl PeerManager {
             peers: HashMap::new(),
             connected_peers: HashSet::new(),
             max_peers,
-            min_acceptable_score: -100.0,
             idle_penalty: 0.1,
             last_maintenance: Instant::now(),
         }
@@ -134,11 +131,18 @@ impl PeerManager {
         }
     }
 
-    /// Update a peer's score
-    pub fn update_score(&mut self, peer_id: &PeerId, delta: f64) {
-        if let Some(peer) = self.peers.get_mut(peer_id) {
-            peer.score += delta;
+    /// Update a peer's score. The score never goes below 0, and a peer that
+    /// hits 0 is removed. Returns true if so, and the caller must evict it.
+    pub fn update_score(&mut self, peer_id: &PeerId, delta: f64) -> bool {
+        let Some(peer) = self.peers.get_mut(peer_id) else {
+            return false;
+        };
+        peer.score = (peer.score + delta).max(0.0);
+        if peer.score > 0.0 {
+            return false;
         }
+        self.remove_peer(peer_id);
+        true
     }
     pub fn select_sync_peer(&self, exclude: &[PeerId]) -> Option<PeerId> {
         self.peers
@@ -218,12 +222,6 @@ impl PeerManager {
 
         for (id, info) in &self.peers {
             if !info.connected {
-                continue;
-            }
-
-            // Check for very low score
-            if info.score < self.min_acceptable_score {
-                candidates.push(*id);
                 continue;
             }
 
@@ -361,44 +359,48 @@ impl PeerManager {
         self.last_maintenance = now;
 
         // Update scores based on idle time
-        for (_id, info) in self.peers.iter_mut() {
-            if !info.connected {
-                continue;
-            }
-
-            // don't charge idle time the last run already counted
-            let idle_time = now
-                .duration_since(info.last_message_time)
-                .min(since_last_maintenance);
-            let idle_seconds = idle_time.as_secs() as f64;
-
-            // Apply idle penalty
-            let penalty = idle_seconds * self.idle_penalty;
-            info.score -= penalty;
-        }
+        let penalties: Vec<(PeerId, f64)> = self
+            .peers
+            .iter()
+            .filter(|(_, info)| info.connected)
+            .map(|(id, info)| {
+                // don't charge idle time the last run already counted
+                let idle_time = now
+                    .duration_since(info.last_message_time)
+                    .min(since_last_maintenance);
+                (*id, idle_time.as_secs() as f64 * self.idle_penalty)
+            })
+            .collect();
+        let mut evicted: Vec<PeerId> = penalties
+            .into_iter()
+            .filter(|(id, penalty)| self.update_score(id, -penalty))
+            .map(|(id, _)| id)
+            .collect();
 
         // Evict peers if we're over the limit
-        let mut evicted = Vec::new();
         if self.connected_peers.len() > self.max_peers {
             let num_to_evict = self.connected_peers.len() - self.max_peers;
-            evicted = self.get_eviction_candidates();
-            evicted.truncate(num_to_evict);
+            let mut over_limit = self.get_eviction_candidates();
+            over_limit.truncate(num_to_evict);
 
-            for id in &evicted {
+            for id in &over_limit {
                 self.remove_peer(id);
             }
+            evicted.extend(over_limit);
         }
         evicted
     }
 
-    /// Update the peer's score due to an invalid bead from the peer
-    pub fn penalize_for_invalid_bead(&mut self, peer_id: &PeerId) {
-        if let Some(peer) = self.peers.get_mut(peer_id) {
-            // Apply a penalty to the peer's score for sending an invalid bead
-            peer.score -= peer.score * peer.score_penalty_multiplier;
-            peer.score_penalty_multiplier *= 2.0; // Double the penalty multiplier
-            peer.last_message_time = Instant::now(); // Reset last message time
-        }
+    /// Update the peer's score due to an invalid bead from the peer.
+    /// Returns true if the peer hit 0 and must be evicted.
+    pub fn penalize_for_invalid_bead(&mut self, peer_id: &PeerId) -> bool {
+        let Some(peer) = self.peers.get_mut(peer_id) else {
+            return false;
+        };
+        let penalty = peer.score * peer.score_penalty_multiplier;
+        peer.score_penalty_multiplier *= 2.0; // Double the penalty multiplier
+        peer.last_message_time = Instant::now(); // Reset last message time
+        self.update_score(peer_id, -penalty)
     }
 }
 
@@ -484,13 +486,14 @@ mod tests {
     }
 
     #[test]
-    fn test_maintenance_evicts_lowest_scoring_peer_over_limit() {
+    fn test_maintenance_evicts_stale_peer_over_limit() {
         let mut manager = PeerManager::new(1);
         let good = generate_peer_id();
         let bad = generate_peer_id();
         manager.add_peer(good, false, None);
         manager.add_peer(bad, false, None);
-        manager.update_score(&bad, -500.0);
+        manager.peers.get_mut(&bad).unwrap().last_message_time =
+            Instant::now() - Duration::from_secs(301);
 
         assert_eq!(manager.maintenance(), vec![bad]);
         assert_eq!(manager.num_connected_peers(), 1);
@@ -518,5 +521,42 @@ mod tests {
         // no time passed, so nothing new to charge
         manager.maintenance();
         assert_eq!(manager.peers[&peer].score, after_first);
+    }
+
+    #[test]
+    fn test_score_hitting_zero_evicts_peer() {
+        let mut manager = PeerManager::new(10);
+        let peer = generate_peer_id();
+        manager.add_peer(peer, false, None);
+
+        assert!(!manager.update_score(&peer, -50.0));
+        assert!(manager.update_score(&peer, -500.0));
+        assert_eq!(manager.peers[&peer].score, 0.0);
+        assert!(!manager.peers[&peer].connected);
+        assert_eq!(manager.num_connected_peers(), 0);
+    }
+
+    #[test]
+    fn test_invalid_bead_penalties_never_raise_score() {
+        let mut manager = PeerManager::new(10);
+        let peer = generate_peer_id();
+        manager.add_peer(peer, false, None);
+
+        let mut last = manager.peers[&peer].score;
+        let mut evicted = false;
+        for _ in 0..20 {
+            evicted = manager.penalize_for_invalid_bead(&peer);
+            let score = manager.peers[&peer].score;
+            assert!(score <= last && score >= 0.0);
+            last = score;
+            if evicted {
+                break;
+            }
+        }
+        assert!(evicted);
+
+        // a peer that comes back at 0 goes again on its next invalid bead
+        manager.add_peer(peer, false, None);
+        assert!(manager.penalize_for_invalid_bead(&peer));
     }
 }
