@@ -115,9 +115,15 @@ pub mod test_utility_functions {
             }
             current_bead_cohorots.push(Cohort(current_cohort_indices));
         }
+        let cohort_map = current_bead_cohorots
+            .iter()
+            .enumerate()
+            .flat_map(|(cohort_idx, cohort)| cohort.0.iter().map(move |&idx| (idx, cohort_idx)))
+            .collect();
         //constructing actual braid object from file-braid object
         (
             Braid {
+                cohort_map,
                 beads: beads_vector,
                 bead_index_mapping: test_braid_vector_bead_mapping,
                 tips: current_braid_tips,
