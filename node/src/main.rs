@@ -1326,8 +1326,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                           continue;
                                       }
                                       match request {
-                                          BeadRequest::GetBeads(hashes) => {
-                                              let mut beads: Vec<Bead> = {
+                                          BeadRequest::GetBeads(mut hashes) => {
+                                              let dropped = cap_sync_response(&mut hashes.0);
+                                              let beads = {
                                                   let braid_lock = braid.read().await;
                                                   hashes
                                                       .iter()
@@ -1336,7 +1337,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                       .cloned()
                                                       .collect()
                                               };
-                                              let dropped = cap_sync_response(&mut beads);
                                               if dropped > 0 {
                                                   warn!(peer = %peer, dropped, "Capped a bead sync response at the batch size");
                                               }
@@ -1372,8 +1372,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                               }
                                           }
                                           BeadRequest::GetAllBeads => {
-                                              let mut all_beads = { braid.read().await.beads.clone() };
-                                              let dropped = cap_sync_response(&mut all_beads);
+                                              let (all_beads, dropped) = {
+                                                  let braid_lock = braid.read().await;
+                                                  let mut refs: Vec<&Bead> = braid_lock.beads.iter().collect();
+                                                  let dropped = cap_sync_response(&mut refs);
+                                                  (refs.into_iter().cloned().collect::<Vec<Bead>>(), dropped)
+                                              };
                                               if dropped > 0 {
                                                   warn!(peer = %peer, dropped, "Capped a GetAllBeads response at the batch size");
                                               }

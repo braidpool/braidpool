@@ -181,11 +181,12 @@ pub const MAX_BEAD_HASHES_PER_MESSAGE: usize = IBD_HASH_PAGE_MAX;
 /// asking for more than this.
 pub const MAX_BEADS_PER_SYNC_RESPONSE: usize = IBD_BATCH_SIZE;
 
-/// Caps `beads` at [`MAX_BEADS_PER_SYNC_RESPONSE`] in place, returning how many
-/// were dropped so the caller can say so in its log.
-pub fn cap_sync_response(beads: &mut Vec<Bead>) -> usize {
-    let dropped = beads.len().saturating_sub(MAX_BEADS_PER_SYNC_RESPONSE);
-    beads.truncate(MAX_BEADS_PER_SYNC_RESPONSE);
+/// Caps `items` at [`MAX_BEADS_PER_SYNC_RESPONSE`] in place, returning how many
+/// were dropped so the caller can say so in its log. Takes hashes or references
+/// too, so a caller can cap before it clones any bead.
+pub fn cap_sync_response<T>(items: &mut Vec<T>) -> usize {
+    let dropped = items.len().saturating_sub(MAX_BEADS_PER_SYNC_RESPONSE);
+    items.truncate(MAX_BEADS_PER_SYNC_RESPONSE);
     dropped
 }
 

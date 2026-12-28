@@ -566,6 +566,14 @@ fn test_codec_does_not_write_a_request_over_the_cap() {
     );
 }
 
+#[test]
+fn test_cap_sync_response_caps_a_repeated_hash() {
+    // One known hash repeated is a cheap request for many copies of a bead.
+    let mut hashes = vec![BeadHash::from_byte_array([7u8; 32]); MAX_BEADS_PER_SYNC_RESPONSE * 2];
+    assert_eq!(cap_sync_response(&mut hashes), MAX_BEADS_PER_SYNC_RESPONSE);
+    assert_eq!(hashes.len(), MAX_BEADS_PER_SYNC_RESPONSE);
+}
+
 fn maximal_bead() -> Bead {
     use crate::committed_metadata::{
         MAX_MINER_IP_LEN, MAX_PARENTS_PER_BEAD, MAX_PAYOUT_ADDRESS_LEN, MAX_TXIDS_PER_BEAD,
