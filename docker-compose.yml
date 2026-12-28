@@ -11,5 +11,7 @@ services:
     build: ./dashboard/api
     env_file:
       - ./dashboard/api/.env
+    environment:
+      - WS_HOST=0.0.0.0
     ports:
-    - 5000:5000
+    - 127.0.0.1:5000:5000

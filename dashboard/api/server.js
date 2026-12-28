@@ -13,7 +13,25 @@ import { fetchMempoolStats } from './utils/fetchMempoolStats.js';
 dotenv.config();
 
 const PORT = process.env.WS_PORT || 5000;
-const wss = new WebSocketServer({ port: PORT });
+const HOST = process.env.WS_HOST || '127.0.0.1';
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// Browsers always send Origin on a WebSocket upgrade, so this keeps other
+// websites open in the operator's browser from reading the API.
+function isAllowedOrigin(origin) {
+  if (!origin) return true;
+  try {
+    return LOOPBACK_HOSTS.has(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+const wss = new WebSocketServer({
+  host: HOST,
+  port: PORT,
+  verifyClient: ({ origin }) => isAllowedOrigin(origin),
+});
 
 const BITCOIN_PRICE_URL = process.env.BITCOIN_PRICE_URL;
 const BITCOIN_PRICE_URL_SUFFIX = process.env.BITCOIN_PRICE_URL_SUFFIX;
@@ -151,4 +169,4 @@ setInterval(() => {
   sendMempoolData();
 }, 30000); // 30-second interval
 
-console.log(`WebSocket server running on ws://localhost:${PORT}`);
+console.log(`WebSocket server running on ws://${HOST}:${PORT}`);
