@@ -5,7 +5,10 @@ import fetchGlobalCryptoData from './utils/fetchGlobalData.js';
 import { fetchHashrateStats } from './utils/fetchHashrate.js';
 import { fetchLatencyData } from './utils/fetchLatency.js';
 import { fetchReward } from './utils/fetchRewards.js';
-import { handleWebSocketConnection } from './ws/handleWebSocketConnection.js';
+import {
+  handleWebSocketConnection,
+  isLocalOrigin,
+} from './ws/handleWebSocketConnection.js';
 import { fetchBlockDetails } from './utils/fetchBlockDetails.js';
 import { fetchAllNodeData } from './utils/fetchBlockChainInfo.js';
 import { fetchPoolInfo } from './utils/fetchPoolInfo.js';
@@ -13,7 +16,10 @@ import { fetchMempoolStats } from './utils/fetchMempoolStats.js';
 dotenv.config();
 
 const PORT = process.env.WS_PORT || 5000;
-const wss = new WebSocketServer({ port: PORT });
+const wss = new WebSocketServer({
+  port: PORT,
+  verifyClient: ({ origin }) => isLocalOrigin(origin),
+});
 
 const BITCOIN_PRICE_URL = process.env.BITCOIN_PRICE_URL;
 const BITCOIN_PRICE_URL_SUFFIX = process.env.BITCOIN_PRICE_URL_SUFFIX;

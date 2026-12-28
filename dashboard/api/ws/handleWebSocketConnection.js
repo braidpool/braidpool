@@ -15,6 +15,19 @@ const ALLOWED_RPC_METHODS = new Set([
   'getblockchaininfo',
 ]);
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// Only browsers send an Origin. Allowing only local ones stops other websites
+// from reading node data through the operator's browser.
+export function isLocalOrigin(origin) {
+  if (!origin) return true;
+  try {
+    return LOCAL_HOSTS.has(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export async function handleWebSocketConnection(ws) {
   console.log('Client connected');
   ws.send(JSON.stringify({ type: 'connection', status: 'connected' }));

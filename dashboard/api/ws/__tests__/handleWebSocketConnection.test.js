@@ -1,4 +1,7 @@
-import { handleWebSocketConnection } from '../handleWebSocketConnection';
+import {
+  handleWebSocketConnection,
+  isLocalOrigin,
+} from '../handleWebSocketConnection';
 import { callRpc } from '../../utils/fetchRpc';
 
 jest.mock('../../utils/fetchRpc', () => ({
@@ -183,5 +186,20 @@ describe('handleWebSocketConnection', () => {
     expect(console.warn).toHaveBeenCalledWith(
       '[SECURITY] Blocked unauthorized RPC method: deleteall'
     );
+  });
+});
+
+describe('isLocalOrigin', () => {
+  test('allows local and missing origins', () => {
+    expect(isLocalOrigin(undefined)).toBe(true);
+    expect(isLocalOrigin('http://localhost:3000')).toBe(true);
+    expect(isLocalOrigin('http://127.0.0.1')).toBe(true);
+    expect(isLocalOrigin('http://[::1]:5173')).toBe(true);
+  });
+
+  test('rejects other origins', () => {
+    expect(isLocalOrigin('https://attacker.example')).toBe(false);
+    expect(isLocalOrigin('http://localhost.attacker.example')).toBe(false);
+    expect(isLocalOrigin('null')).toBe(false);
   });
 });
