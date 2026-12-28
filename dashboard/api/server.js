@@ -5,7 +5,10 @@ import fetchGlobalCryptoData from './utils/fetchGlobalData.js';
 import { fetchHashrateStats } from './utils/fetchHashrate.js';
 import { fetchLatencyData } from './utils/fetchLatency.js';
 import { fetchReward } from './utils/fetchRewards.js';
-import { handleWebSocketConnection } from './ws/handleWebSocketConnection.js';
+import {
+  handleWebSocketConnection,
+  isAllowedOrigin,
+} from './ws/handleWebSocketConnection.js';
 import { fetchBlockDetails } from './utils/fetchBlockDetails.js';
 import { fetchAllNodeData } from './utils/fetchBlockChainInfo.js';
 import { fetchPoolInfo } from './utils/fetchPoolInfo.js';
@@ -14,19 +17,6 @@ dotenv.config();
 
 const PORT = process.env.WS_PORT || 5000;
 const HOST = process.env.WS_HOST || '127.0.0.1';
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-
-// Browsers always send Origin on a WebSocket upgrade, so this keeps other
-// websites open in the operator's browser from reading the API.
-function isAllowedOrigin(origin) {
-  if (!origin) return true;
-  try {
-    return LOOPBACK_HOSTS.has(new URL(origin).hostname);
-  } catch {
-    return false;
-  }
-}
-
 const wss = new WebSocketServer({
   host: HOST,
   port: PORT,
