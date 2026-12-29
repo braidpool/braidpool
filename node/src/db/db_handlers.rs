@@ -20,6 +20,8 @@ pub const DB_CHANNEL_CAPACITY: usize = 1024;
 /// Maximum number of beads (including orphans) to insert in a single bulk query to limit the memory consumption
 pub const BATCH_INSERT_THRESHOLD: usize = 500;
 pub const FETCH_BEAD_BATCH_SIZE: u32 = 50;
+/// Attempts for one batch insert before its failure is reported to the sender.
+pub const DB_INSERT_RETRIES: u32 = 3;
 //Bulk insertion sub-queries
 const BULK_INSERT_BEADS: &str =
     "INSERT INTO bead (id, hash, nVersion, hashPrevBlock, hashMerkleRoot, nTime, 
@@ -199,7 +201,7 @@ impl DBHandler {
             all_bead_data.push(json!({
                 "id": bead_id as i64,
                 "hash": hex::encode(block_hash_bytes),
-                "nVersion": bead.block_header.version.to_consensus(),
+                "nVersion": bead.block_header.version.to_consensus() as u32,
                 "hashPrevBlock": hex::encode(bead.block_header.prev_blockhash.to_byte_array()),
                 "hashMerkleRoot": hex::encode(bead.block_header.merkle_root.to_byte_array()),
                 "nTime": bead.block_header.time,
@@ -368,6 +370,31 @@ impl DBHandler {
 
         Ok(())
     }
+    /// [`Self::insert_beads_batch`] with a bounded retry. Each attempt is one
+    /// transaction that rolls back on failure.
+    async fn insert_beads_batch_retrying(
+        &self,
+        beads: Vec<BeadInsertData>,
+        orphans: Vec<BeadInsertData>,
+    ) -> Result<(), DBErrors> {
+        let mut attempt = 0;
+        loop {
+            match self
+                .insert_beads_batch(beads.clone(), orphans.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt + 1 >= DB_INSERT_RETRIES => return Err(error),
+                Err(error) => {
+                    let backoff = std::time::Duration::from_millis(100 << attempt);
+                    error!(error = ?error, attempt, ?backoff, "Batch insert failed, retrying");
+                    tokio::time::sleep(backoff).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     //Individual insertion operations
     pub async fn insert_query_handler(&mut self) {
         debug!("Query handler task started");
@@ -378,6 +405,7 @@ impl DBHandler {
                         InsertTupleTypes::InsertBeadsBatch {
                             beads,
                             removed_orphans,
+                            ack,
                         },
                 } => {
                     debug!(
@@ -385,16 +413,15 @@ impl DBHandler {
                         orphan_count = removed_orphans.len(),
                         "Received batch insert request"
                     );
-                    match self.insert_beads_batch(beads, removed_orphans).await {
-                        Ok(_) => {
-                            debug!("Batch insertion completed successfully");
-                        }
-                        Err(error) => {
-                            error!(
-                                error = ?error,
-                                "Failed to insert beads in batch"
-                            );
-                        }
+                    let result = self
+                        .insert_beads_batch_retrying(beads, removed_orphans)
+                        .await;
+                    match &result {
+                        Ok(_) => debug!("Batch insertion completed successfully"),
+                        Err(error) => error!(error = ?error, "Failed to insert beads in batch"),
+                    }
+                    if let Some(ack) = ack {
+                        let _ = ack.send(result);
                     }
                 }
             }
@@ -577,7 +604,7 @@ pub async fn fetch_beads_in_batch(
 /// Reconstructs a [`Bead`] from a single `Bead` table row.
 fn build_bead_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Bead, DBErrors> {
     let mut bead = Bead::default();
-    bead.block_header.version = BlockVersion::from_consensus(row.get::<i32, _>("nVersion"));
+    bead.block_header.version = BlockVersion::from_consensus(row.get::<u32, _>("nVersion") as i32);
     bead.block_header.bits = CompactTarget::from_consensus(row.get::<u32, _>("nBits"));
     bead.block_header.time = row.get::<u32, _>("nTime");
     bead.block_header.nonce = row.get::<u32, _>("nNonce");
@@ -672,7 +699,7 @@ pub async fn fetch_bead_by_bead_hash(
         .bind(bead_hash.to_byte_array().to_vec())
         .map(|row: sqlx::sqlite::SqliteRow| {
             let id = row.get::<i32, _>("id");
-            let version = BlockVersion::from_consensus(row.get::<i32, _>("nVersion"));
+            let version = BlockVersion::from_consensus(row.get::<u32, _>("nVersion") as i32);
             let prev_block_hash = match row.get::<Vec<u8>, _>("hashPrevBlock").try_into() {
                 Ok(arr) => BlockHash::from_byte_array(arr),
                 Err(_) => {
@@ -988,5 +1015,54 @@ pub mod test {
                 bead_hash
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_bead_with_top_bit_version_round_trips() {
+        let network = PoolNetwork::Cpunet;
+        let (handler, _db_tx) = DBHandler::new_in_memory(network).await.unwrap();
+        let test_pool = handler.db_connection_pool.clone();
+        let ancestors = std::env::current_dir().unwrap();
+        let ancestors_directory: Vec<&Path> = ancestors.ancestors().collect();
+        let test_absolute_path = ancestors_directory[1].join(BRAIDTESTDIRECTORY);
+        let file_path = test_absolute_path.join("random2.json");
+        let (current_file_braid, _file_braid) =
+            loading_braid_from_file(file_path.to_str().unwrap());
+
+        let mut beads =
+            BeadInsertData::resolve_many(&current_file_braid, current_file_braid.beads.iter())
+                .unwrap();
+        // Version 0xE0000000 is negative as i32; the beads after it must still be saved.
+        let top_bit_version = BlockVersion::from_consensus(0xE000_0000u32 as i32);
+        beads[1].bead.block_header.version = top_bit_version;
+        let top_bit_hash = compute_block_hash(&beads[1].bead.block_header, network);
+        let expected_beads = beads.len();
+
+        handler
+            .insert_beads_batch(beads, vec![])
+            .await
+            .expect("batch with a top-bit version bead was not saved");
+
+        let bead_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bead")
+            .fetch_one(&test_pool)
+            .await
+            .unwrap();
+        assert_eq!(bead_count as usize, expected_beads);
+
+        let fetched = fetch_bead_by_bead_hash(&test_pool, top_bit_hash)
+            .await
+            .unwrap()
+            .expect("top-bit version bead not found by hash");
+        assert_eq!(fetched.block_header.version, top_bit_version);
+
+        let reloaded = fetch_beads_in_batch(&test_pool, FETCH_BEAD_BATCH_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.len(), expected_beads);
+        let reloaded_bead = reloaded
+            .iter()
+            .find(|b| compute_block_hash(&b.block_header, network) == top_bit_hash)
+            .expect("top-bit version bead missing after reload");
+        assert_eq!(reloaded_bead.block_header.version, top_bit_version);
     }
 }

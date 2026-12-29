@@ -83,7 +83,7 @@ export async function fetchMempoolStats() {
               (latestBlockFeeRaw.timestamp || 0) * 1000
             ).toLocaleTimeString(),
             btc: latestBlockFeeRaw.avgFees / 1e8,
-            usd: latestBlockFeeRaw.USD / 100,
+            usd: (latestBlockFeeRaw.avgFees / 1e8) * latestBlockFeeRaw.USD,
             eur: (latestBlockFeeRaw.avgFees / 1e8) * btcRates.EUR,
             jpy: (latestBlockFeeRaw.avgFees / 1e8) * btcRates.JPY,
           },

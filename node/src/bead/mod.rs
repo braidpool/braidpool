@@ -118,9 +118,12 @@ braidpool_protocol! {
     /// **Variants:**
     /// - `GenesisMismatch`: Genesis beads don't match between peers
     /// - `BeadHashNotFound`: Requested bead hash not found in local store
+    /// - `Syncing`: Responder is still in its own IBD and will not serve its
+    ///   partial braid
     pub enum BeadSyncError {
         GenesisMismatch     = 0,
         BeadHashNotFound    = 1,
+        Syncing             = 2,
     }
 }
 
