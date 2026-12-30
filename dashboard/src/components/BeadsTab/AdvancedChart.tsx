@@ -39,9 +39,7 @@ export default function AdvancedChart({
           second: '2-digit',
         })
       }
-      tooltipValueFormatter={(value) =>
-        `${Number(value).toFixed(2)} ${unit}`
-      }
+      tooltipValueFormatter={(value) => `${Number(value).toFixed(2)} ${unit}`}
       showLegend={false}
     />
   );
