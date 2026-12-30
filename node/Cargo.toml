@@ -33,6 +33,7 @@ if-addrs = { workspace = true }
 anyhow = { workspace = true }
 socket2 = { version = "0.5", features = ["all"] }
 reqwest = { workspace = true }
+tower = { workspace = true }
 braidpool-common = {path = "../braidpool-common"}
 
 [build-dependencies]

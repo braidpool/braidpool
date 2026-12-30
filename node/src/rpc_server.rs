@@ -14,6 +14,7 @@ use crate::stratum::BlockTemplate;
 use crate::utils::compute_block_hash;
 use crate::utils::BeadHash;
 use bitcoin::Transaction;
+use futures::future::{ready, Either, Ready};
 use futures::lock::Mutex;
 use jsonrpsee::core::async_trait;
 use jsonrpsee::core::middleware::Batch;
@@ -22,6 +23,8 @@ use jsonrpsee::core::middleware::RpcServiceT;
 use jsonrpsee::core::to_json_raw_value;
 use jsonrpsee::core::SubscriptionResult;
 use jsonrpsee::proc_macros::rpc;
+use jsonrpsee::server::middleware::http::Authority;
+use jsonrpsee::server::{HttpRequest, HttpResponse};
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::types::Request;
 use jsonrpsee::ConnectionId;
@@ -34,6 +37,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tracing::{error, info, warn};
 
@@ -1094,6 +1098,54 @@ where
         self.0.notification(n)
     }
 }
+/// Rejects requests whose `Host` or `Origin` is not localhost when the RPC
+/// server is bound to a loopback address. Without this a web page can reach
+/// the RPC through a WebSocket or through DNS rebinding.
+#[derive(Clone)]
+struct LocalOnly<S> {
+    inner: S,
+    enabled: bool,
+}
+
+fn is_local(authority: &Authority) -> bool {
+    matches!(authority.host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+impl<S> tower::Service<HttpRequest> for LocalOnly<S>
+where
+    S: tower::Service<HttpRequest, Response = HttpResponse>,
+{
+    type Response = HttpResponse;
+    type Error = S::Error;
+    type Future = Either<S::Future, Ready<Result<HttpResponse, S::Error>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest) -> Self::Future {
+        let host_ok = Authority::from_http_request(&request).is_some_and(|a| is_local(&a));
+        // Only browsers send Origin, so braidpool-cli and the dashboard API are unaffected.
+        let origin_ok = request.headers().get("origin").is_none_or(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|o| Authority::try_from(o).ok())
+                .is_some_and(|a| is_local(&a))
+        });
+        if !self.enabled || (host_ok && origin_ok) {
+            Either::Left(self.inner.call(request))
+        } else {
+            warn!(
+                host = ?request.headers().get("host"),
+                origin = ?request.headers().get("origin"),
+                "Rejected RPC request from non-local host or origin"
+            );
+            Either::Right(ready(Ok(jsonrpsee::server::http::response::denied())))
+        }
+    }
+}
+
 //server building
 //running a server in seperate spawn event
 pub async fn run_rpc_server(
@@ -1109,8 +1161,16 @@ pub async fn run_rpc_server(
     //Initializing the middleware
     let rpc_middleware =
         jsonrpsee::server::middleware::rpc::RpcServiceBuilder::new().layer_fn(LoggingMiddleware);
+    let local_only = bind_address
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback());
+    let http_middleware = tower::ServiceBuilder::new().layer_fn(move |inner| LocalOnly {
+        inner,
+        enabled: local_only,
+    });
     //building the context/server supporting the http transport and ws
     let server = jsonrpsee::server::Server::builder()
+        .set_http_middleware(http_middleware)
         .set_rpc_middleware(rpc_middleware)
         .build(bind_address)
         .await
@@ -1277,6 +1337,52 @@ pub async fn test_extend_rpc() {
         client.request("getbeadcount", get_bead_params).await;
 
     assert_eq!(num_beads.unwrap(), 2);
+}
+
+#[tokio::test]
+pub async fn test_rpc_rejects_foreign_host_and_origin() {
+    let braid = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
+    let (proxy_tx, _) = mpsc::unbounded_channel();
+    let (server_addr, _) = run_rpc_server(
+        braid,
+        "127.0.0.1:0",
+        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
+        Arc::new(Mutex::new(stratum::BlockTemplate::default())),
+        proxy_tx,
+        None,
+        test_db_tx(),
+    )
+    .await
+    .unwrap();
+
+    let ws_with_origin = |origin: &'static str| {
+        let mut headers = jsonrpsee::ws_client::HeaderMap::new();
+        headers.insert(
+            "origin",
+            jsonrpsee::ws_client::HeaderValue::from_static(origin),
+        );
+        WsClientBuilder::default()
+            .set_headers(headers)
+            .build(format!("ws://{}", server_addr))
+    };
+    assert!(ws_with_origin("http://localhost:3000").await.is_ok());
+    assert!(ws_with_origin("https://attacker.example").await.is_err());
+
+    let status = reqwest::Client::new()
+        .post(format!("http://{}", server_addr))
+        .header("host", "attacker.example")
+        .json(
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "getbeadcount", "params": []}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
