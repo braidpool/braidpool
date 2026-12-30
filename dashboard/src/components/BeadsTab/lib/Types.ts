@@ -3,6 +3,7 @@ export interface AnimatedStatCardProps {
   title: string;
   value: string;
   color?: string;
+  unit?: string;
 }
 
 //Dashboard
@@ -74,6 +75,7 @@ export interface AdvancedchartProps {
   description?: React.ReactNode;
   headerRight?: React.ReactNode;
   downloadFileName?: string;
+  compact?: boolean;
 }
 //Reward section
 

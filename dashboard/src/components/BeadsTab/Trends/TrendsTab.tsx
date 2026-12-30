@@ -9,13 +9,16 @@ export function TrendsTab({ timeRange }: { timeRange: string }) {
   const [chartHovered, setChartHovered] = useState(false);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6 p-3">
       {/* Subtabs */}
-      <div className="border-b border-gray-800">
-        <nav
-          className="-mb-px flex flex-wrap justify-center gap-x-10"
-          aria-label="Tabs"
-        >
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-gray-800">
+        <div className="py-2">
+          <h2 className="text-xl font-semibold text-white">Network Trends</h2>
+          <p className="text-sm text-gray-300">
+            Real-time performance and historical network statistics
+          </p>
+        </div>
+        <nav className="-mb-px flex flex-wrap gap-x-6" aria-label="Tabs">
           {TrendsTABS.map((tab) => (
             <button
               key={tab.id}

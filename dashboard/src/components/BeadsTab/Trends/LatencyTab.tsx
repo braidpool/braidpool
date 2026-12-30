@@ -139,10 +139,10 @@ export default function LatencyTab({ timeRange }: { timeRange: string }) {
     );
   }
 
-  // ✅ Render UI
+  //  Render UI
   return (
-    <div className="space-y-4 ">
-      <div>
+    <div className="space-y-6">
+      <div className="[&_h3]:text-base [&_h3]:font-semibold">
         <AdvancedChart
           data={chartData}
           yLabel="Latency"
@@ -159,17 +159,20 @@ export default function LatencyTab({ timeRange }: { timeRange: string }) {
             </div>
           }
           downloadFileName="network-latency"
+          compact
         />
       </div>
 
-      <div className="grid sm:grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 [&_h3]:text-lg [&_h3]:leading-tight [&_p]:text-sm [&>div]:h-full">
         <AnimatedStatCard
           title="Average Latency"
           value={latencyData.averageLatency}
+          unit="ms"
         />
         <AnimatedStatCard
           title="Peak Latency"
           value={latencyData.peakLatency}
+          unit="ms"
         />
         <AnimatedStatCard
           title="Active Peers"

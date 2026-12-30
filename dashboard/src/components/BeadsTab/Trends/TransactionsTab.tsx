@@ -142,9 +142,9 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
     `Moving Avg (${stats?.averagingWindow || 0} blocks)`;
 
   return (
-    <div className="space-y-4 ">
+    <div className="space-y-6">
       {error && <ContextualError message={error} details={errorDetails} />}
-      <div>
+      <div className="[&_h3]:text-base [&_h3]:font-semibold">
         <AdvancedChart
           data={chartData.slice(-10)}
           yLabel="Transactions per Block"
@@ -178,10 +178,11 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
             </div>
           }
           downloadFileName="transaction-activity"
+          compact
         />
       </div>
 
-      <div className="grid sm:grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 [&_h3]:text-lg [&_h3]:leading-tight [&_p]:text-sm [&>div]:h-full">
         <AnimatedStatCard
           title="Mempool Size"
           value={
@@ -191,6 +192,7 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
                 ? 'Loading...'
                 : 'No data'
           }
+          unit="tx"
         />
         <AnimatedStatCard
           title="Avg Fee Rate"
@@ -201,6 +203,7 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
                 ? 'Loading...'
                 : 'No data'
           }
+          unit="sat/vB"
         />
         <AnimatedStatCard
           title="Avg Tx Size"
@@ -211,6 +214,7 @@ export default function TransactionsTab({ timeRange }: TransactionTabProps) {
                 ? 'Loading...'
                 : 'No data'
           }
+          unit="vB"
         />
       </div>
     </div>
