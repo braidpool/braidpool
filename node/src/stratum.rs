@@ -32,6 +32,149 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, error, info, trace, warn};
 
 pub const DISCONNECT_SIGNAL: &str = "!!!_INTERNAL_DISCONNECT_SIGNAL_!!!";
+
+/// Assembles a candidate block from a reconstructed coinbase and a job's template data.
+///
+/// The caller supplies the fully-spliced coinbase bytes (for SV1: `coinbase1 + extranonce1 +
+/// extranonce2 + coinbase2`; for the SV2 share path: the template's coinbase prefix/suffix around the
+/// extranonce), the merkle branch bytes, the template transactions, and the resolved header fields.
+/// This is the shared path both the SV1 `mining.submit` handler and the SV2 share consumer use to
+/// build a bead's candidate block identically.
+///
+/// The witness handling differs by caller. SV1 decodes the coinbase from `coinb1‖ext‖coinb2`, which
+/// carries no witness, so it passes the segwit reserved value in `witness_commitment` and this
+/// function attaches it. SV2 reconstructs from a template coinbase that is already serialized with
+/// its witness, so it passes `None` and the existing witness is left untouched. The attach therefore
+/// runs only when the decoded coinbase input has an empty witness.
+///
+/// # Errors
+/// [`StratumErrors::InvalidCoinbase`] if the coinbase bytes don't decode, the coinbase has no input,
+/// or the coinbase input needs a witness (empty) but `witness_commitment` is missing/empty.
+pub fn reconstruct_candidate_block(
+    coinbase_bytes: &[u8],
+    merkle_branches: &[Vec<u8>],
+    transactions: &[Transaction],
+    prev_blockhash: bitcoin::BlockHash,
+    bits: bitcoin::CompactTarget,
+    version: i32,
+    ntime: u32,
+    nonce: u32,
+    witness_commitment: Option<&Witness>,
+) -> Result<bitcoin::Block, StratumErrors> {
+    let mut cursor = Cursor::new(coinbase_bytes);
+    let mut coinbase_tx =
+        Transaction::consensus_decode(&mut cursor).map_err(|_| StratumErrors::InvalidCoinbase)?;
+
+    // Recompute the merkle root from the new coinbase txid and the job's merkle path.
+    let merkle_root_bytes = calculate_merkle_root(coinbase_tx.compute_txid(), merkle_branches);
+    let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
+
+    // Attach the segwit witness commitment to the coinbase input, but only when the decoded coinbase
+    // has none. SV1's coinbase arrives witness-less and supplies the reserved value here; SV2's
+    // template coinbase is already witnessed, so re-pushing would corrupt the witness commitment.
+    let input = coinbase_tx
+        .input
+        .get_mut(0)
+        .ok_or(StratumErrors::InvalidCoinbase)?;
+    if input.witness.is_empty() {
+        let witness_bytes = witness_commitment
+            .and_then(|witness| witness.iter().next())
+            .ok_or(StratumErrors::InvalidCoinbase)?;
+        input.witness.push(witness_bytes);
+    }
+
+    let header = BlockHeader {
+        version: bitcoin::blockdata::block::Version::from_consensus(version),
+        prev_blockhash,
+        merkle_root,
+        time: ntime,
+        bits,
+        nonce,
+    };
+
+    let mut txdata = vec![coinbase_tx];
+    txdata.extend_from_slice(transactions);
+    Ok(bitcoin::Block { header, txdata })
+}
+
+/// Appends an SV2 extended-channel extranonce to the coinbase input's scriptSig and re-serializes.
+///
+/// SV2 defines the mined coinbase scriptSig as `coinbase_prefix ‖ extranonce`, where the braidpool
+/// template provider uses the template coinbase's full scriptSig as `coinbase_prefix`. The miner
+/// (through the tproxy) rolls `extranonce = extranonce1 ‖ extranonce2` after it. This reproduces that
+/// exact byte layout so the reconstructed coinbase txid matches the one the pool validated PoW
+/// against. The template coinbase is already serialized with its witness, so that witness is
+/// preserved for [`reconstruct_candidate_block`] with `witness_commitment = None`.
+///
+/// # Errors
+/// [`StratumErrors::InvalidCoinbase`] if the coinbase bytes don't decode or have no input.
+pub fn splice_coinbase_extranonce(
+    coinbase_tx_bytes: &[u8],
+    extranonce: &[u8],
+) -> Result<Vec<u8>, StratumErrors> {
+    let mut cursor = Cursor::new(coinbase_tx_bytes);
+    let mut coinbase_tx =
+        Transaction::consensus_decode(&mut cursor).map_err(|_| StratumErrors::InvalidCoinbase)?;
+    let input = coinbase_tx
+        .input
+        .get_mut(0)
+        .ok_or(StratumErrors::InvalidCoinbase)?;
+    let mut script = input.script_sig.to_bytes();
+    script.extend_from_slice(extranonce);
+    input.script_sig = bitcoin::ScriptBuf::from_bytes(script);
+    Ok(serialize(&coinbase_tx))
+}
+
+/// Interprets extranonce bytes as a big-endian `u64`, using the low-order (last) 8 bytes if longer.
+///
+/// These values feed only the bead's `uncommitted_metadata` (not the bead hash or PoW), so the
+/// truncation that can occur in audit mode — where the pool-assigned prefix exceeds 8 bytes — is
+/// non-consensus. The long-term fix is to widen the field to raw bytes alongside the
+/// `uncommitted_metadata` rework, which is a bead wire-format change.
+pub fn extranonce_to_u64(bytes: &[u8]) -> u64 {
+    let tail = &bytes[bytes.len().saturating_sub(8)..];
+    let mut buf = [0u8; 8];
+    buf[8 - tail.len()..].copy_from_slice(tail);
+    u64::from_be_bytes(buf)
+}
+
+/// Builds an SV2 share's candidate block: splices the extranonce into the template coinbase, then
+/// reconstructs the block through the same [`reconstruct_candidate_block`] path SV1 uses.
+///
+/// `extranonce` is the full `extranonce1 ‖ extranonce2` from the validated share. The template
+/// coinbase already carries its witness, so no witness commitment is passed.
+///
+/// # Errors
+/// Propagates [`StratumErrors::InvalidCoinbase`] from the splice or the reconstruction.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_sv2_candidate_block(
+    coinbase_tx_bytes: &[u8],
+    extranonce: &[u8],
+    merkle_branches: &[Vec<u8>],
+    transactions: &[Transaction],
+    prev_blockhash: BlockHash,
+    bits: bitcoin::CompactTarget,
+    version: i32,
+    ntime: u32,
+    nonce: u32,
+) -> Result<bitcoin::Block, StratumErrors> {
+    let coinbase_bytes = splice_coinbase_extranonce(coinbase_tx_bytes, extranonce)?;
+    reconstruct_candidate_block(
+        &coinbase_bytes,
+        merkle_branches,
+        transactions,
+        prev_blockhash,
+        bits,
+        version,
+        ntime,
+        nonce,
+        None,
+    )
+}
+
+/// Bounded capacity of each miner's outbound channel.
+/// Referenced at both channel-creation and queue-depth calculation sites so they stay in sync.
+const DOWNSTREAM_CHANNEL_CAPACITY: usize = 1024;
 const PREFIX_EXHAUSTION_WARNING_THRESHOLD: u16 = 60000;
 const PREFIX_MAX_VALUE: u16 = u16::MAX; // Maximum prefix value in audit mode
 const PREFIX_BYTES_SIZE: usize = 2; // Size of prefix in bytes
@@ -786,23 +929,11 @@ impl DownstreamClient {
             "Reconstructed coinbase transaction"
         );
 
-        let mut coinbase_cursor = Cursor::new(coinbase_bytes);
-        let mut coinbase_tx: Transaction = match bitcoin::Transaction::consensus_decode(
-            &mut coinbase_cursor,
-        ) {
-            Ok(tx) => tx,
-            Err(e) => {
-                error!(connection_id = %connection_id_hex, error = %e, "Failed to decode coinbase transaction");
-                self.share_counters.invalid += 1;
-                return Err(StratumErrors::InvalidCoinbase);
-            }
-        };
-
-        //computing merkle new merkle path due to updated coinbase transaction
+        // Decode the merkle branch bytes from the job's merkle path. The coinbase decode,
+        // merkle-root computation and block assembly happen in `reconstruct_candidate_block` below.
         let mut merkle_branches_bytes: Vec<Vec<u8>> = Vec::new();
         for merkle_branch in submitted_job.coinbase_merkle_path.clone() {
             let mut merkle_branch_bytes: [u8; 32] = [0u8; 32];
-            //Computing hex of merkle branch in big-endian as expected by the miner
             if let Err(e) = hex::decode_to_slice(&merkle_branch, &mut merkle_branch_bytes) {
                 error!(connection_id = %connection_id_hex, error = %e, merkle_branch = %merkle_branch, "Failed to decode merkle branch hex");
                 self.share_counters.invalid += 1;
@@ -810,10 +941,6 @@ impl DownstreamClient {
             }
             merkle_branches_bytes.push(Vec::from(merkle_branch_bytes));
         }
-        let merkle_root_bytes =
-            calculate_merkle_root(coinbase_tx.compute_txid(), merkle_branches_bytes.as_slice());
-        //Computing the newly constructed merkle root via the merkle path
-        let merkle_root = TxMerkleNode::from_byte_array(merkle_root_bytes);
 
         //Applying version mask received during mining.configure
         // Job version
@@ -866,89 +993,35 @@ impl DownstreamClient {
             final_masked_version =
                 (header_version & !mask_version_bits) | (version_bits & mask_version_bits);
         }
-        //Computing the block header
-        let header = BlockHeader {
-            version: bitcoin::blockdata::block::Version::from_consensus(final_masked_version),
-            prev_blockhash: submitted_job.blocktemplate.previousblockhash,
-            merkle_root: merkle_root,
-            time: ntime_u32,
-            bits: submitted_job.blocktemplate.bits,
-            nonce: nonce_u32,
+        // Assemble the candidate block from the reconstructed coinbase, the job's merkle
+        // branches and template — shared with the SV2 share path.
+        let complete_block = match reconstruct_candidate_block(
+            &coinbase_bytes,
+            &merkle_branches_bytes,
+            &submitted_job.blocktemplate.transactions,
+            submitted_job.blocktemplate.previousblockhash,
+            submitted_job.blocktemplate.bits,
+            final_masked_version,
+            ntime_u32,
+            nonce_u32,
+            submitted_job.coinbase_witness_commitment.as_ref(),
+        ) {
+            Ok(block) => block,
+            Err(e) => {
+                self.share_counters.invalid += 1;
+                return Err(e);
+            }
         };
+        let header = complete_block.header;
+        let coinbase_tx_for_submission = complete_block.txdata[0].clone();
         let compact_target = submitted_job.blocktemplate.bits;
         let target = bitcoin::Target::from_compact(compact_target);
         debug!(
             connection_id = %connection_id_hex,
             target = %hex::encode(target.to_be_bytes()),
-            "Mining target"
+            block_hash = %compute_block_hash(&header, self.network),
+            "Reconstructed candidate block"
         );
-        debug!(
-            connection_id = %connection_id_hex,
-            block_hash = %compute_block_hash(&header,self.network),
-            "Block hash computed"
-        );
-
-        // Print each header field in big-endian hex just before PoW validation
-        let coinbase_txid_be_hex = hex::encode(coinbase_tx.compute_txid().to_byte_array());
-        let version_be_hex = {
-            let v = header.version.to_consensus() as u32;
-            hex::encode(v.to_be_bytes())
-        };
-        let prevhash_be_hex = hex::encode(header.prev_blockhash.to_byte_array());
-        let merkle_root_be_hex = hex::encode(header.merkle_root.to_byte_array());
-        let time_be_hex = hex::encode(header.time.to_be_bytes());
-        let bits_be_hex = hex::encode(header.bits.to_consensus().to_be_bytes());
-        let nonce_be_hex = hex::encode(header.nonce.to_be_bytes());
-
-        debug!(
-            connection_id = %connection_id_hex,
-            coinbase_txid = %coinbase_txid_be_hex,
-            version = %version_be_hex,
-            prev_blockhash = %prevhash_be_hex,
-            merkle_root = %merkle_root_be_hex,
-            time = %time_be_hex,
-            bits = %bits_be_hex,
-            nonce = %nonce_be_hex,
-            "Block header fields for submission"
-        );
-        //Pushing back the witness comittment
-        let witness = match &submitted_job.coinbase_witness_commitment {
-            Some(w) => w.to_vec(),
-            None => {
-                error!(
-                    connection_id = %connection_id_hex,
-                    job_id = job_id_str,
-                    "Job missing witness commitment"
-                );
-                self.share_counters.invalid += 1;
-                return Err(StratumErrors::InvalidCoinbase);
-            }
-        };
-        let witness_bytes = match witness.get(0) {
-            Some(w) => w,
-            None => {
-                error!(connection_id = %connection_id_hex, "Witness commitment is empty");
-                self.share_counters.invalid += 1;
-                return Err(StratumErrors::InvalidCoinbase);
-            }
-        };
-        match coinbase_tx.input.get_mut(0) {
-            Some(input) => input.witness.push(witness_bytes),
-            None => {
-                error!(connection_id = %connection_id_hex, "Coinbase transaction has no inputs");
-                self.share_counters.invalid += 1;
-                return Err(StratumErrors::InvalidCoinbase);
-            }
-        };
-        let coinbase_tx_for_submission = coinbase_tx.clone();
-        let mut block_transactions = vec![coinbase_tx];
-        block_transactions.extend(submitted_job.blocktemplate.transactions.clone());
-
-        // Construct and log the complete block using rust-bitcoin's Block struct
-        let complete_block = bitcoin::Block {
-            header,
-            txdata: block_transactions,
-        };
         // For cpunet, use custom block_hash calculation; otherwise use standard validate_pow
         let pow_result = if self.network.is_cpunet() {
             // Cpunet uses a modified block hash with "cpunet\0" suffix
@@ -4411,6 +4484,228 @@ mod test {
         let bytes_read = reader.read_line(&mut line).await.unwrap();
         let response: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(response["id"], 1);
+    }
+
+    #[test]
+    fn reconstruct_candidate_block_builds_block_and_attaches_witness() {
+        use bitcoin::hashes::Hash;
+        // Minimal coinbase-shaped transaction to serialize and feed back in.
+        let coinbase = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::null(),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(5_000_000_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        };
+        let coinbase_bytes = bitcoin::consensus::serialize(&coinbase);
+        let mut commitment = Witness::new();
+        commitment.push([0xaa; 32]);
+
+        let block = reconstruct_candidate_block(
+            &coinbase_bytes,
+            &[], // no merkle branches → root is the coinbase txid
+            &[], // no other transactions
+            bitcoin::BlockHash::all_zeros(),
+            bitcoin::CompactTarget::from_consensus(0x207fffff),
+            0x20000000,
+            1234,
+            7,
+            Some(&commitment),
+        )
+        .expect("valid coinbase should reconstruct");
+
+        assert_eq!(block.txdata.len(), 1, "only the coinbase, no other txs");
+        assert_eq!(block.header.time, 1234);
+        assert_eq!(block.header.nonce, 7);
+        assert!(
+            !block.txdata[0].input[0].witness.is_empty(),
+            "witness commitment must be attached to the coinbase input"
+        );
+    }
+
+    #[test]
+    fn reconstruct_candidate_block_rejects_undecodable_coinbase() {
+        let result = reconstruct_candidate_block(
+            &[0x00, 0x01, 0x02], // not a valid transaction encoding
+            &[],
+            &[],
+            bitcoin::BlockHash::from_byte_array([0u8; 32]),
+            bitcoin::CompactTarget::from_consensus(0x207fffff),
+            0x20000000,
+            0,
+            0,
+            None,
+        );
+        assert!(matches!(result, Err(StratumErrors::InvalidCoinbase)));
+    }
+
+    #[test]
+    fn reconstruct_candidate_block_preserves_preexisting_witness() {
+        use bitcoin::hashes::Hash;
+        // SV2 feeds a template coinbase that is already serialized with its witness. Passing
+        // witness_commitment: None must leave that witness untouched (exactly one element), not
+        // drop it or push a second one on top.
+        let mut existing = Witness::new();
+        existing.push([0x11; 32]);
+        let coinbase = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::null(),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: existing,
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(5_000_000_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        };
+        let coinbase_bytes = bitcoin::consensus::serialize(&coinbase);
+
+        let block = reconstruct_candidate_block(
+            &coinbase_bytes,
+            &[],
+            &[],
+            bitcoin::BlockHash::all_zeros(),
+            bitcoin::CompactTarget::from_consensus(0x207fffff),
+            0x20000000,
+            1234,
+            7,
+            None, // SV2: coinbase already witnessed
+        )
+        .expect("already-witnessed coinbase should reconstruct without a commitment arg");
+
+        let witness = &block.txdata[0].input[0].witness;
+        assert_eq!(
+            witness.len(),
+            1,
+            "the pre-existing witness must be preserved, not doubled"
+        );
+        assert_eq!(
+            witness.iter().next().unwrap(),
+            [0x11; 32],
+            "the original witness bytes must be unchanged"
+        );
+    }
+
+    /// Builds a minimal witnessed coinbase with a given scriptSig, as the SV2 template path produces.
+    #[cfg(test)]
+    fn sv2_test_coinbase(script_sig: &[u8]) -> Vec<u8> {
+        let mut witness = Witness::new();
+        witness.push([0x22; 32]);
+        let coinbase = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::null(),
+                script_sig: bitcoin::ScriptBuf::from_bytes(script_sig.to_vec()),
+                sequence: bitcoin::Sequence::MAX,
+                witness,
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(5_000_000_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        };
+        serialize(&coinbase)
+    }
+
+    #[test]
+    fn splice_coinbase_extranonce_appends_to_scriptsig_and_keeps_witness() {
+        let coinbase_bytes = sv2_test_coinbase(&[0x03, 0xaa, 0xbb, 0xcc]);
+        let extranonce = [0xde, 0xad, 0xbe, 0xef];
+
+        let spliced = splice_coinbase_extranonce(&coinbase_bytes, &extranonce)
+            .expect("splice should succeed");
+        let mut cursor = Cursor::new(spliced.as_slice());
+        let tx = Transaction::consensus_decode(&mut cursor).expect("spliced coinbase decodes");
+
+        assert_eq!(
+            tx.input[0].script_sig.to_bytes(),
+            vec![0x03, 0xaa, 0xbb, 0xcc, 0xde, 0xad, 0xbe, 0xef],
+            "extranonce must be appended after the template scriptSig"
+        );
+        assert_eq!(
+            tx.input[0].witness.len(),
+            1,
+            "the template coinbase witness must be preserved by the splice"
+        );
+    }
+
+    #[test]
+    fn splice_coinbase_extranonce_rejects_undecodable() {
+        let result = splice_coinbase_extranonce(&[0x00, 0x01], &[0x02]);
+        assert!(matches!(result, Err(StratumErrors::InvalidCoinbase)));
+    }
+
+    #[test]
+    fn extranonce_to_u64_big_endian_and_truncation() {
+        assert_eq!(extranonce_to_u64(&[]), 0);
+        assert_eq!(extranonce_to_u64(&[0x01]), 1);
+        assert_eq!(
+            extranonce_to_u64(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00]),
+            256
+        );
+        // Longer than 8 bytes: low-order (last) 8 bytes are used.
+        assert_eq!(
+            extranonce_to_u64(&[0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05]),
+            5
+        );
+    }
+
+    #[test]
+    fn reconstruct_sv2_candidate_block_splices_extranonce_into_txid() {
+        use bitcoin::hashes::Hash;
+        let coinbase_bytes = sv2_test_coinbase(&[0x03, 0x11, 0x22, 0x33]);
+
+        let base = reconstruct_sv2_candidate_block(
+            &coinbase_bytes,
+            &[],
+            &[],
+            &[],
+            bitcoin::BlockHash::all_zeros(),
+            bitcoin::CompactTarget::from_consensus(0x207fffff),
+            0x20000000,
+            1234,
+            7,
+        )
+        .expect("reconstruct with empty extranonce");
+
+        let rolled = reconstruct_sv2_candidate_block(
+            &coinbase_bytes,
+            &[0xaa, 0xbb, 0xcc, 0xdd],
+            &[],
+            &[],
+            bitcoin::BlockHash::all_zeros(),
+            bitcoin::CompactTarget::from_consensus(0x207fffff),
+            0x20000000,
+            1234,
+            7,
+        )
+        .expect("reconstruct with a rolled extranonce");
+
+        assert_ne!(
+            base.txdata[0].compute_txid(),
+            rolled.txdata[0].compute_txid(),
+            "a different extranonce must yield a different coinbase txid"
+        );
+        assert_ne!(
+            base.header.merkle_root, rolled.header.merkle_root,
+            "the merkle root must track the coinbase txid change"
+        );
+        assert_eq!(
+            rolled.txdata[0].input[0].witness.len(),
+            1,
+            "the template witness must survive reconstruction"
+        );
     }
 
     #[tokio::test]

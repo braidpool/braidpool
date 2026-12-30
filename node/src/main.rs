@@ -61,9 +61,13 @@ const SEED_DNS: &str = "/dnsaddr/french.braidpool.net";
 //combined addr for dns resolution and dialing of boot for peer discovery
 const ADDR_REFRENCE: &str =
     "/dnsaddr/french.braidpool.net/p2p/12D3KooWG9z8TziaNuYyEcc9FeUC3FTtrEf2XSnSdDpLvx4Jh2w3";
+use pool_sv2::{
+    config::{CoinbaseRewardScript, PoolConfig, Secp256k1PublicKey, Secp256k1SecretKey},
+    PoolSv2,
+};
 use tokio::sync::{
     mpsc::{self},
-    RwLock,
+    watch, RwLock,
 };
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -977,6 +981,151 @@ async fn main() -> Result<(), Box<dyn Error>> {
     //IPC(inter process communication) based `getblocktemplate` and `notification` to send to the downstream via the `cmempoold` architecture
     info!(socket = %args.ipc_socket, "IPC socket path");
 
+    // Set up SV2 pool if sv2-pool-port is configured.
+    // Retains recent templates by id so the SV2 share consumer can rebuild a bead's candidate
+    // block from a ValidatedShare. Populated by the IPC template consumer, read here.
+    let sv2_reconstruct_cache: node::Sv2TemplateCache =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
+    let sv2_template_tx = if let Some(port) = args.sv2_pool_port {
+        let pubkey_str = args.sv2_authority_pubkey.as_deref().unwrap_or_default();
+        let seckey_str = args.sv2_authority_seckey.as_deref().unwrap_or_default();
+        let coinbase_addr = args.sv2_pool_coinbase_addr.as_deref().unwrap_or_default();
+
+        let pubkey = pubkey_str.parse::<Secp256k1PublicKey>().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid --sv2-authority-pubkey: {e}"),
+            )
+        })?;
+        let seckey = seckey_str.parse::<Secp256k1SecretKey>().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid --sv2-authority-seckey: {e}"),
+            )
+        })?;
+        let coinbase_script = CoinbaseRewardScript::from_descriptor(&format!(
+            "addr({coinbase_addr})"
+        ))
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid --sv2-pool-coinbase-addr: {e}"),
+            )
+        })?;
+        let listen_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid sv2 pool listen address: {e}"),
+            )
+        })?;
+
+        let pool_config = PoolConfig::for_braidpool(listen_addr, pubkey, seckey, coinbase_script);
+        // watch::channel — latest-wins. Pool always sees the newest template; a slow
+        // pool skips stale fee refreshes but never misses a prev_hash change.
+        // sv2-apps receives via watch::Receiver<Option<BraidpoolTemplate>>.
+        let (tx, rx) =
+            watch::channel::<Option<braidpool_common::template::BraidpoolTemplate>>(None);
+        let pool = PoolSv2::new(pool_config).with_braidpool_template_watch(rx);
+        let (share_rx_tx, share_rx_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            if let Err(e) = pool.start(Some(share_rx_tx)).await {
+                error!(error = %e, "SV2 pool exited");
+            }
+        });
+
+        let consumer_cache = sv2_reconstruct_cache.clone();
+        let swarm_for_consumer = swarm_handler_arc.clone();
+        // One configured payout address per SV2 channel (the pool's coinbase address). Individual
+        // miners behind a shared tproxy are attributed to this address; per-miner attribution is
+        // not carried through the tproxy.
+        let sv2_payout_addr = coinbase_addr.to_string();
+
+        tokio::spawn(async move {
+            match share_rx_rx.await {
+                Ok(mut share_receiver) => {
+                    while let Some(share) = share_receiver.recv().await {
+                        // Custom-job shares carry no template_id and can't be mapped to a template.
+                        let Some(template_id) = share.template_id else {
+                            warn!(
+                                channel_id = share.channel_id,
+                                "SV2 share has no template_id (custom job) — skipping bead"
+                            );
+                            continue;
+                        };
+                        let template = {
+                            let guard = consumer_cache.lock().await;
+                            guard.get(&template_id).cloned()
+                        };
+                        let Some(template) = template else {
+                            warn!(
+                                template_id,
+                                channel_id = share.channel_id,
+                                "No cached template for SV2 share — skipping bead"
+                            );
+                            continue;
+                        };
+                        // SV2 coinbase scriptSig = template scriptSig ‖ extranonce1 ‖ extranonce2.
+                        let mut extranonce = share.extranonce1.clone();
+                        extranonce.extend_from_slice(&share.extranonce2);
+                        // share.version is the final block version the pool already validated
+                        // (BIP-320 rolling applied), so it is used directly as the header version.
+                        let candidate_block = match node::stratum::reconstruct_sv2_candidate_block(
+                            &template.coinbase_tx,
+                            &extranonce,
+                            &template.merkle_branches,
+                            &template.transactions,
+                            template.prev_blockhash,
+                            template.bits,
+                            share.version as i32,
+                            share.ntime,
+                            share.nonce,
+                        ) {
+                            Ok(block) => block,
+                            Err(e) => {
+                                error!(template_id, error = %e,
+                                    "Failed to reconstruct SV2 candidate block");
+                                continue;
+                            }
+                        };
+                        let extranonce_1 = node::stratum::extranonce_to_u64(&share.extranonce1);
+                        let extranonce_2 = node::stratum::extranonce_to_u64(&share.extranonce2);
+                        // SV2 shares arrive through the tproxy, so there is no per-miner IP at this
+                        // boundary; miner_ip is left empty rather than attributing the channel's IP.
+                        if let Err(e) = swarm_for_consumer
+                            .lock()
+                            .await
+                            .propagate_valid_bead(
+                                candidate_block,
+                                extranonce_2,
+                                "",
+                                template.job_timestamp,
+                                &sv2_payout_addr,
+                                extranonce_1,
+                            )
+                            .await
+                        {
+                            error!(template_id, error = %e, "Failed to propagate SV2 bead");
+                        }
+                    }
+                }
+                Err(_) => warn!("SV2 pool shut down before share bridge was ready"),
+            }
+        });
+
+        info!(port = port, "SV2 pool started in BraidpoolIpc mode");
+        Some(tx)
+    } else {
+        None
+    };
+
+    // Some only in SV2 mode — the IPC template consumer populates this so the share consumer can
+    // reconstruct beads by template_id.
+    let sv2_reconstruct_cache_for_ipc = sv2_template_tx
+        .as_ref()
+        .map(|_| sv2_reconstruct_cache.clone());
+
     // Spawn IPC handler
     let _ipc_handler = if !args.audit {
         Some(tokio::task::spawn_blocking(move || {
@@ -1036,6 +1185,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 &mut latest_template_merkle_branch_for_ipc.clone(),
                                 template_cache_for_consumer,
                                 latest_template_id_for_consumer,
+                                sv2_template_tx,
+                                sv2_reconstruct_cache_for_ipc,
                             )
                             .await
                             {

@@ -1,5 +1,6 @@
 //These implementations must be defined under lib.rs as they are required for intergration tests
 use crate::{rpc_server::DashboardEvents, utils::compute_block_hash};
+use bitcoin::hashes::Hash as _;
 use bitcoin::{
     consensus::encode::deserialize, ecdsa::Signature, BlockHash, CompactTarget, EcdsaSighashType,
     Txid,
@@ -8,7 +9,10 @@ use num::ToPrimitive;
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::UNIX_EPOCH};
 
 use futures::lock::Mutex;
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::{
+    mpsc::{self, Receiver, Sender},
+    watch,
+};
 #[allow(unused_imports)]
 use tracing::{debug, error, info, trace, warn};
 
@@ -27,6 +31,43 @@ pub const MAX_CACHED_TEMPLATES: usize = 90;
 /// freed only once no remaining job_id references it, preventing use-after-eviction.
 /// At bead rate (150ms), 20 slots retain ~3s of history for in-flight submits.
 pub const GLOBAL_JOB_STORE_CAPACITY: usize = 20;
+
+/// Template data retained by `template_id` so the SV2 share consumer can reconstruct a bead's
+/// candidate block from a `ValidatedShare`.
+///
+/// A validated SV2 share carries only the extranonce and the header nonce fields; the coinbase,
+/// merkle branch and the remaining transactions needed to assemble the block (and the bead's
+/// committed transaction ids) live on the node side. This is captured when the template is built
+/// for the SV2 pool and looked up by the consumer when a share arrives.
+#[derive(Debug, Clone)]
+pub struct Sv2ReconstructTemplate {
+    /// Full serialized template coinbase (already witnessed); the share's extranonce is spliced in.
+    pub coinbase_tx: Vec<u8>,
+    /// Non-coinbase transactions, in block order, for the bead's committed transaction ids.
+    pub transactions: Vec<bitcoin::Transaction>,
+    /// Merkle branch from the coinbase to the root (each entry is a 32-byte hash).
+    pub merkle_branches: Vec<Vec<u8>>,
+    /// Previous block hash for the candidate header.
+    pub prev_blockhash: BlockHash,
+    /// Compact target (nbits) for the candidate header.
+    pub bits: CompactTarget,
+    /// Block version for the candidate header.
+    pub version: i32,
+    /// Template header timestamp, used as the bead's job-sent/start timestamp.
+    pub job_timestamp: u32,
+}
+
+/// Shared, bounded cache of [`Sv2ReconstructTemplate`] keyed by braidpool `template_id`.
+///
+/// `tokio::sync::Mutex` because it is shared between the IPC template consumer (which runs on a
+/// dedicated current-thread runtime) and the SV2 share consumer (which runs on the main runtime).
+pub type Sv2TemplateCache = Arc<tokio::sync::Mutex<HashMap<u64, Sv2ReconstructTemplate>>>;
+
+/// Number of recent SV2 reconstruction templates to retain.
+///
+/// A share references the template the miner was working on, so only a few recent templates are
+/// needed to cover in-flight submits across template refreshes; the oldest is evicted past this.
+pub const SV2_RECONSTRUCT_CACHE_SIZE: usize = 16;
 
 use crate::{
     bead::Bead,
@@ -167,6 +208,14 @@ pub async fn ipc_template_consumer(
         tokio::sync::Mutex<HashMap<TemplateId, Arc<crate::ipc::client::BlockTemplate>>>,
     >,
     latest_template_id: Arc<Mutex<TemplateId>>,
+    // watch::Sender so the pool always sees the latest template and never blocks.
+    // A slow pool skips stale intermediate templates; a dropped prev-hash is never lost.
+    mut sv2_template_tx: Option<
+        watch::Sender<Option<braidpool_common::template::BraidpoolTemplate>>,
+    >,
+    // Populated alongside each SV2 template forward so the share consumer can reconstruct a bead's
+    // candidate block by `template_id`. `None` when SV2 forwarding is disabled.
+    sv2_reconstruct_cache: Option<Sv2TemplateCache>,
 ) -> Result<(), IPCtemplateError> {
     while let Some(ipc_template) = template_rx.recv().await {
         let template_bytes = match &ipc_template.processed_block_hex {
@@ -262,6 +311,7 @@ pub async fn ipc_template_consumer(
                 "New block template"
             );
 
+            // Notify SV1 miners first — must never be delayed by SV2 backpressure.
             let notification_sent_or_not = notifier_tx
                 .send(NotifyCmd::SendToAll {
                     template: template,
@@ -275,6 +325,97 @@ pub async fn ipc_template_consumer(
                 }
                 Err(error) => {
                     error!(error = ?error, "Failed to send template notification");
+                }
+            }
+
+            if let Some(ref sv2_tx) = sv2_template_tx {
+                let height = ipc_template.components.height;
+                // Skip the initial template fetch (height=0) — height comes from TipChanged
+                // and is unknown before the first block notification. The pool will receive
+                // the correct template on the first TipChanged event.
+                if height == 0 {
+                    warn!("Skipping SV2 forward for initial template — height unknown");
+                } else if let Some(coinbase) = template_transactions.first() {
+                    // Each merkle branch must be exactly 32 bytes. Collecting into an
+                    // Option rejects the whole path if any branch is malformed, rather
+                    // than silently truncating it — a short path corrupts the merkle
+                    // root and would invalidate every SV2 share.
+                    let merkle_path: Option<Vec<[u8; 32]>> = ipc_template
+                        .components
+                        .coinbase_merkle_path
+                        .iter()
+                        .map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                        .collect();
+                    match merkle_path {
+                        Some(merkle_path) => {
+                            let coinbase_tx = bitcoin::consensus::encode::serialize(coinbase);
+                            let prev_hash: [u8; 32] =
+                                template_header.prev_blockhash.to_byte_array();
+
+                            // Retain everything the SV2 share consumer needs to rebuild this
+                            // template's candidate block, keyed by the same template_id the pool
+                            // reports on a ValidatedShare. The coinbase is cloned because it is
+                            // moved into the BraidpoolTemplate below.
+                            if let Some(cache) = sv2_reconstruct_cache.as_ref() {
+                                let numeric_template_id = match &template_id {
+                                    TemplateId::Braidpool(id) => *id,
+                                    TemplateId::Upstream(_) => 0,
+                                };
+                                let entry = Sv2ReconstructTemplate {
+                                    coinbase_tx: coinbase_tx.clone(),
+                                    transactions: template_transactions
+                                        .get(1..)
+                                        .unwrap_or(&[])
+                                        .to_vec(),
+                                    merkle_branches: ipc_template
+                                        .components
+                                        .coinbase_merkle_path
+                                        .clone(),
+                                    prev_blockhash: template_header.prev_blockhash,
+                                    bits: template_header.bits,
+                                    version: template_header.version.to_consensus(),
+                                    job_timestamp: template_header.time,
+                                };
+                                let mut guard = cache.lock().await;
+                                guard.insert(numeric_template_id, entry);
+                                // template_id is monotonically increasing, so the smallest key is
+                                // the oldest template — evict it once past the retention bound.
+                                while guard.len() > SV2_RECONSTRUCT_CACHE_SIZE {
+                                    let oldest = match guard.keys().min().copied() {
+                                        Some(k) => k,
+                                        None => break,
+                                    };
+                                    guard.remove(&oldest);
+                                }
+                            }
+
+                            let braidpool_tmpl = braidpool_common::template::BraidpoolTemplate {
+                                coinbase_tx,
+                                merkle_path,
+                                prev_hash,
+                                nbits: template_header.bits.to_consensus(),
+                                header_timestamp: template_header.time,
+                                version: template_header.version.to_consensus(),
+                                height,
+                                template_id: match &template_id {
+                                    TemplateId::Braidpool(id) => *id,
+                                    TemplateId::Upstream(_) => 0,
+                                },
+                            };
+                            // watch::Sender::send returns Err only when all receivers are dropped.
+                            // Otherwise it always overwrites — slow pool skips stale templates,
+                            // and a new prev_hash is never silently dropped.
+                            if sv2_tx.send(Some(braidpool_tmpl)).is_err() {
+                                warn!(template_id = %template_id, "SV2 watch channel closed — disabling SV2 forwarding");
+                                sv2_template_tx = None;
+                            }
+                        }
+                        None => {
+                            warn!(template_id = %template_id, "Malformed coinbase merkle branch (not 32 bytes) — skipping SV2 forward");
+                        }
+                    }
+                } else {
+                    warn!(template_id = %template_id, "Template has no coinbase transaction — skipping SV2 forward");
                 }
             }
         } else {
