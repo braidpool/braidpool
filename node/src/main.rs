@@ -982,6 +982,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!(socket = %args.ipc_socket, "IPC socket path");
 
     // Set up SV2 pool if sv2-pool-port is configured.
+    // Retains recent templates by id so the SV2 share consumer can rebuild a bead's candidate
+    // block from a ValidatedShare. Populated by the IPC template consumer, read here.
+    let sv2_reconstruct_cache: node::Sv2TemplateCache =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
     let sv2_template_tx = if let Some(port) = args.sv2_pool_port {
         let pubkey_str = args.sv2_authority_pubkey.as_deref().unwrap_or_default();
         let seckey_str = args.sv2_authority_seckey.as_deref().unwrap_or_default();
@@ -1030,16 +1035,79 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         });
 
+        let consumer_cache = sv2_reconstruct_cache.clone();
+        let swarm_for_consumer = swarm_handler_arc.clone();
+        // One configured payout address per SV2 channel (the pool's coinbase address). Individual
+        // miners behind a shared tproxy are attributed to this address; per-miner attribution is
+        // not carried through the tproxy.
+        let sv2_payout_addr = coinbase_addr.to_string();
+
         tokio::spawn(async move {
             match share_rx_rx.await {
                 Ok(mut share_receiver) => {
                     while let Some(share) = share_receiver.recv().await {
-                        // TODO: call propagate_valid_bead(share) to build a bead from the validated share
-                        info!(
-                            template_id = ?share.template_id,
-                            channel_id = share.channel_id,
-                            "ValidatedShare received from SV2 pool"
-                        );
+                        // Custom-job shares carry no template_id and can't be mapped to a template.
+                        let Some(template_id) = share.template_id else {
+                            warn!(
+                                channel_id = share.channel_id,
+                                "SV2 share has no template_id (custom job) — skipping bead"
+                            );
+                            continue;
+                        };
+                        let template = {
+                            let guard = consumer_cache.lock().await;
+                            guard.get(&template_id).cloned()
+                        };
+                        let Some(template) = template else {
+                            warn!(
+                                template_id,
+                                channel_id = share.channel_id,
+                                "No cached template for SV2 share — skipping bead"
+                            );
+                            continue;
+                        };
+                        // SV2 coinbase scriptSig = template scriptSig ‖ extranonce1 ‖ extranonce2.
+                        let mut extranonce = share.extranonce1.clone();
+                        extranonce.extend_from_slice(&share.extranonce2);
+                        // share.version is the final block version the pool already validated
+                        // (BIP-320 rolling applied), so it is used directly as the header version.
+                        let candidate_block = match node::stratum::reconstruct_sv2_candidate_block(
+                            &template.coinbase_tx,
+                            &extranonce,
+                            &template.merkle_branches,
+                            &template.transactions,
+                            template.prev_blockhash,
+                            template.bits,
+                            share.version as i32,
+                            share.ntime,
+                            share.nonce,
+                        ) {
+                            Ok(block) => block,
+                            Err(e) => {
+                                error!(template_id, error = %e,
+                                    "Failed to reconstruct SV2 candidate block");
+                                continue;
+                            }
+                        };
+                        let extranonce_1 = node::stratum::extranonce_to_u64(&share.extranonce1);
+                        let extranonce_2 = node::stratum::extranonce_to_u64(&share.extranonce2);
+                        // SV2 shares arrive through the tproxy, so there is no per-miner IP at this
+                        // boundary; miner_ip is left empty rather than attributing the channel's IP.
+                        if let Err(e) = swarm_for_consumer
+                            .lock()
+                            .await
+                            .propagate_valid_bead(
+                                candidate_block,
+                                extranonce_2,
+                                "",
+                                template.job_timestamp,
+                                &sv2_payout_addr,
+                                extranonce_1,
+                            )
+                            .await
+                        {
+                            error!(template_id, error = %e, "Failed to propagate SV2 bead");
+                        }
                     }
                 }
                 Err(_) => warn!("SV2 pool shut down before share bridge was ready"),
@@ -1051,6 +1119,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+
+    // Some only in SV2 mode — the IPC template consumer populates this so the share consumer can
+    // reconstruct beads by template_id.
+    let sv2_reconstruct_cache_for_ipc = sv2_template_tx
+        .as_ref()
+        .map(|_| sv2_reconstruct_cache.clone());
 
     // Spawn IPC handler
     let _ipc_handler = if !args.audit {
@@ -1112,6 +1186,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 template_cache_for_consumer,
                                 latest_template_id_for_consumer,
                                 sv2_template_tx,
+                                sv2_reconstruct_cache_for_ipc,
                             )
                             .await
                             {

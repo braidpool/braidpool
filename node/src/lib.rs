@@ -32,6 +32,43 @@ pub const MAX_CACHED_TEMPLATES: usize = 90;
 /// At bead rate (150ms), 20 slots retain ~3s of history for in-flight submits.
 pub const GLOBAL_JOB_STORE_CAPACITY: usize = 20;
 
+/// Template data retained by `template_id` so the SV2 share consumer can reconstruct a bead's
+/// candidate block from a `ValidatedShare`.
+///
+/// A validated SV2 share carries only the extranonce and the header nonce fields; the coinbase,
+/// merkle branch and the remaining transactions needed to assemble the block (and the bead's
+/// committed transaction ids) live on the node side. This is captured when the template is built
+/// for the SV2 pool and looked up by the consumer when a share arrives.
+#[derive(Debug, Clone)]
+pub struct Sv2ReconstructTemplate {
+    /// Full serialized template coinbase (already witnessed); the share's extranonce is spliced in.
+    pub coinbase_tx: Vec<u8>,
+    /// Non-coinbase transactions, in block order, for the bead's committed transaction ids.
+    pub transactions: Vec<bitcoin::Transaction>,
+    /// Merkle branch from the coinbase to the root (each entry is a 32-byte hash).
+    pub merkle_branches: Vec<Vec<u8>>,
+    /// Previous block hash for the candidate header.
+    pub prev_blockhash: BlockHash,
+    /// Compact target (nbits) for the candidate header.
+    pub bits: CompactTarget,
+    /// Block version for the candidate header.
+    pub version: i32,
+    /// Template header timestamp, used as the bead's job-sent/start timestamp.
+    pub job_timestamp: u32,
+}
+
+/// Shared, bounded cache of [`Sv2ReconstructTemplate`] keyed by braidpool `template_id`.
+///
+/// `tokio::sync::Mutex` because it is shared between the IPC template consumer (which runs on a
+/// dedicated current-thread runtime) and the SV2 share consumer (which runs on the main runtime).
+pub type Sv2TemplateCache = Arc<tokio::sync::Mutex<HashMap<u64, Sv2ReconstructTemplate>>>;
+
+/// Number of recent SV2 reconstruction templates to retain.
+///
+/// A share references the template the miner was working on, so only a few recent templates are
+/// needed to cover in-flight submits across template refreshes; the oldest is evicted past this.
+pub const SV2_RECONSTRUCT_CACHE_SIZE: usize = 16;
+
 use crate::{
     bead::Bead,
     braid::{AddBeadStatus, Braid},
@@ -176,6 +213,9 @@ pub async fn ipc_template_consumer(
     mut sv2_template_tx: Option<
         watch::Sender<Option<braidpool_common::template::BraidpoolTemplate>>,
     >,
+    // Populated alongside each SV2 template forward so the share consumer can reconstruct a bead's
+    // candidate block by `template_id`. `None` when SV2 forwarding is disabled.
+    sv2_reconstruct_cache: Option<Sv2TemplateCache>,
 ) -> Result<(), IPCtemplateError> {
     while let Some(ipc_template) = template_rx.recv().await {
         let template_bytes = match &ipc_template.processed_block_hex {
@@ -311,6 +351,44 @@ pub async fn ipc_template_consumer(
                             let coinbase_tx = bitcoin::consensus::encode::serialize(coinbase);
                             let prev_hash: [u8; 32] =
                                 template_header.prev_blockhash.to_byte_array();
+
+                            // Retain everything the SV2 share consumer needs to rebuild this
+                            // template's candidate block, keyed by the same template_id the pool
+                            // reports on a ValidatedShare. The coinbase is cloned because it is
+                            // moved into the BraidpoolTemplate below.
+                            if let Some(cache) = sv2_reconstruct_cache.as_ref() {
+                                let numeric_template_id = match &template_id {
+                                    TemplateId::Braidpool(id) => *id,
+                                    TemplateId::Upstream(_) => 0,
+                                };
+                                let entry = Sv2ReconstructTemplate {
+                                    coinbase_tx: coinbase_tx.clone(),
+                                    transactions: template_transactions
+                                        .get(1..)
+                                        .unwrap_or(&[])
+                                        .to_vec(),
+                                    merkle_branches: ipc_template
+                                        .components
+                                        .coinbase_merkle_path
+                                        .clone(),
+                                    prev_blockhash: template_header.prev_blockhash,
+                                    bits: template_header.bits,
+                                    version: template_header.version.to_consensus(),
+                                    job_timestamp: template_header.time,
+                                };
+                                let mut guard = cache.lock().await;
+                                guard.insert(numeric_template_id, entry);
+                                // template_id is monotonically increasing, so the smallest key is
+                                // the oldest template — evict it once past the retention bound.
+                                while guard.len() > SV2_RECONSTRUCT_CACHE_SIZE {
+                                    let oldest = match guard.keys().min().copied() {
+                                        Some(k) => k,
+                                        None => break,
+                                    };
+                                    guard.remove(&oldest);
+                                }
+                            }
+
                             let braidpool_tmpl = braidpool_common::template::BraidpoolTemplate {
                                 coinbase_tx,
                                 merkle_path,
