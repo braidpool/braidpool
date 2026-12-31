@@ -834,13 +834,12 @@ impl UpstreamPoolClient {
                 if let Some(request_id) = id.as_u64() {
                     // Check if this is a pending configure request
                     if let Some(response_tx) = self.pending_requests.remove(&request_id) {
-                        info!("Received configure response from upstream, caching it");
-                        let msg_clone = msg.clone();
-
-                        // Cache the response for future use
-                        {
+                        if let Some(error) = msg.get("error").filter(|e| !e.is_null()) {
+                            error!("Upstream configure failed, not caching it: {}", error);
+                        } else {
+                            info!("Received configure response from upstream, caching it");
                             let mut cache = self.upstream_cache.write().await;
-                            cache.set_configure(msg_clone);
+                            cache.set_configure(msg.clone());
                         }
 
                         if let Err(e) = response_tx.send(msg.clone()).await {
@@ -1821,5 +1820,26 @@ mod tests {
             }
             _ => panic!("Expected InvalidMethodParams due to wrong extranonce2 length"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_configure_error_is_not_cached() {
+        let (mut client, _, _) = create_test_client();
+        let (response_tx, mut response_rx) = mpsc::channel(2);
+
+        client.pending_requests.insert(1, response_tx.clone());
+        client
+            .handle_upstream_message(r#"{"id":1,"result":null,"error":[20,"Busy",null]}"#)
+            .await
+            .unwrap();
+        assert_eq!(response_rx.recv().await.unwrap()["error"][1], "Busy");
+        assert!(client.upstream_cache.read().await.get_configure().is_none());
+
+        client.pending_requests.insert(2, response_tx);
+        client
+            .handle_upstream_message(r#"{"id":2,"result":{"version-rolling":true},"error":null}"#)
+            .await
+            .unwrap();
+        assert!(client.upstream_cache.read().await.get_configure().is_some());
     }
 }
