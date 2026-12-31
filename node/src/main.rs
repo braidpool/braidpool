@@ -24,7 +24,7 @@ use node::utils::resolve_datadir;
 use node::utils::BeadHash;
 use node::SwarmHandler;
 use node::{
-    bead::{Bead, BeadHashes, BeadRequest, BeadResponse, BeadSyncError},
+    bead::{cap_sync_response, Bead, BeadHashes, BeadRequest, BeadResponse, BeadSyncError},
     behaviour::{self, BEAD_ANNOUNCE_PROTOCOL, BRAIDPOOL_TOPIC},
     braid, cli, config,
     db::db_handlers::DBHandler,
@@ -1326,7 +1326,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                           continue;
                                       }
                                       match request {
-                                          BeadRequest::GetBeads(hashes) => {
+                                          BeadRequest::GetBeads(mut hashes) => {
+                                              let dropped = cap_sync_response(&mut hashes.0);
                                               let beads = {
                                                   let braid_lock = braid.read().await;
                                                   hashes
@@ -1336,6 +1337,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                       .cloned()
                                                       .collect()
                                               };
+                                              if dropped > 0 {
+                                                  warn!(peer = %peer, dropped, "Capped a bead sync response at the batch size");
+                                              }
                                               if swarm.behaviour_mut().respond_with_beads(channel, beads).is_err() {
                                                   warn!(peer = %peer, "Bead sync response channel closed, disconnecting the peer");
                                                   let _ = swarm.disconnect_peer_id(peer);
@@ -1368,7 +1372,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                               }
                                           }
                                           BeadRequest::GetAllBeads => {
-                                              let all_beads = { braid.read().await.beads.clone() };
+                                              let (all_beads, dropped) = {
+                                                  let braid_lock = braid.read().await;
+                                                  let mut refs: Vec<&Bead> = braid_lock.beads.iter().collect();
+                                                  let dropped = cap_sync_response(&mut refs);
+                                                  (refs.into_iter().cloned().collect::<Vec<Bead>>(), dropped)
+                                              };
+                                              if dropped > 0 {
+                                                  warn!(peer = %peer, dropped, "Capped a GetAllBeads response at the batch size");
+                                              }
                                               if swarm.behaviour_mut().respond_with_beads(channel, all_beads).is_err() {
                                                   warn!(peer = %peer, "Bead sync response channel closed, disconnecting the peer");
                                                   let _ = swarm.disconnect_peer_id(peer);
