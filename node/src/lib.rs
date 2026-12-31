@@ -160,6 +160,8 @@ pub const EXTRANONCE_SEPARATOR: [u8; EXTRANONCE1_SIZE + EXTRANONCE2_SIZE] =
 ///   [`BlockTemplate`] state, wrapped in an [`Arc`] and [`Mutex`].
 /// * `latest_template_merkle_branch_arc` - A thread-safe, mutable reference to the
 ///   latest Merkle branch data for the coinbase transaction, wrapped in an [`Arc`] and [`Mutex`].
+/// * `job_store` - The Stratum job store that tracks the active Bitcoin tip.
+/// * `braid` - The braid, read to record its bead count when the Bitcoin tip changes.
 ///
 /// # Returns
 ///
@@ -174,6 +176,8 @@ pub async fn ipc_template_consumer(
         tokio::sync::Mutex<HashMap<TemplateId, Arc<crate::ipc::client::BlockTemplate>>>,
     >,
     latest_template_id: Arc<Mutex<TemplateId>>,
+    job_store: Arc<Mutex<stratum::GlobalJobStore>>,
+    braid: Arc<tokio::sync::RwLock<Braid>>,
 ) -> Result<(), IPCtemplateError> {
     while let Some(ipc_template) = template_rx.recv().await {
         let template_bytes = match &ipc_template.processed_block_hex {
@@ -190,10 +194,6 @@ pub async fn ipc_template_consumer(
         if template_bytes.len() > 0 {
             // Generate new template_id for every template
             let template_id = get_next_template_id();
-            {
-                let mut latest_id = latest_template_id.lock().await;
-                *latest_id = template_id.clone();
-            }
 
             // Cache the IPC template with this new ID
             {
@@ -236,38 +236,23 @@ pub async fn ipc_template_consumer(
                 ..Default::default()
             };
 
-            // One scope: the template and its merkle branch must be replaced atomically,
-            // or a miner connecting mid-update reads a new template with the stale branch.
-            {
-                let mut latest_template = latest_template_arc.lock().await;
-                latest_template.version = template.version;
-                latest_template.rules = template.rules.clone();
-                latest_template.vbavailable = template.vbavailable.clone();
-                latest_template.vbrequired = template.vbrequired;
-                latest_template.previousblockhash = template.previousblockhash.clone();
-                latest_template.transactions = template.transactions.clone();
-                latest_template.coinbaseaux = template.coinbaseaux.clone();
-                latest_template.coinbasevalue = template.coinbasevalue;
-                latest_template.longpollid = template.longpollid.clone();
-                latest_template.target = template.target.clone();
-                latest_template.mintime = template.mintime;
-                latest_template.mutable = template.mutable.clone();
-                latest_template.noncerange = template.noncerange.clone();
-                latest_template.sigoplimit = template.sigoplimit;
-                latest_template.sizelimit = template.sizelimit;
-                latest_template.weightlimit = template.weightlimit;
-                latest_template.curtime = template.curtime;
-                latest_template.bits = template.bits;
-                latest_template.height = template.height;
-                latest_template.default_witness_commitment =
-                    template.default_witness_commitment.clone();
+            let tip_changed =
+                job_store.lock().await.local_tip() != Some(template.previousblockhash);
+            if tip_changed {
+                let braid_bead_count = braid.read().await.beads.len();
+                job_store
+                    .lock()
+                    .await
+                    .update_local_tip(template.previousblockhash, braid_bead_count);
+            }
 
-                let mut latest_template_merkle_branch =
-                    latest_template_merkle_branch_arc.lock().await;
-                latest_template_merkle_branch.clear();
-                for branch in merkle_branch_coinbase.iter() {
-                    latest_template_merkle_branch.push(branch.clone());
-                }
+            {
+                let mut latest_id = latest_template_id.lock().await;
+                let mut latest_template = latest_template_arc.lock().await;
+                let mut latest_merkle_branch = latest_template_merkle_branch_arc.lock().await;
+                *latest_id = template_id.clone();
+                *latest_template = template.clone();
+                *latest_merkle_branch = merkle_branch_coinbase.clone();
             }
             info!(
                 template_id = %template_id,
@@ -328,6 +313,18 @@ impl SwarmHandler {
             },
             swarm_stratum_bridge_rx,
         )
+    }
+    /// True when a braid bead built on `prev_blockhash` sits `depth` or more cohorts from the end.
+    pub(crate) async fn has_bead_on_at_depth(
+        &self,
+        prev_blockhash: bitcoin::BlockHash,
+        depth: usize,
+        since_bead: usize,
+    ) -> bool {
+        self.braid_arc
+            .read()
+            .await
+            .has_bead_on_at_depth(prev_blockhash, depth, since_bead)
     }
     pub async fn propagate_valid_bead(
         &mut self,
