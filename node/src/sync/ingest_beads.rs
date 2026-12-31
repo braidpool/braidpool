@@ -69,7 +69,7 @@ pub fn ingest_beads(braid: &mut Braid, beads: &[Bead]) -> Result<IngestOutcome, 
             AddBeadStatus::DagAlreadyContainsBead => {
                 debug!("Received a bead already present in DAG.");
             }
-            AddBeadStatus::ParentsNotYetReceived => {
+            AddBeadStatus::ParentsNotYetReceived | AddBeadStatus::OrphanAlreadyParked => {
                 debug!("Received an orphan bead.");
             }
         }
