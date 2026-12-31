@@ -137,6 +137,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             info!(beads = fetched_beads.len(), "Beads loaded from DB");
             for bead in &fetched_beads {
                 let curr_bead_status = guard.extend(&bead);
+                // Rows written by an earlier build were never validated. A failing row is
+                // skipped rather than aborting startup; it stays in the DB untouched.
+                if let braid::AddBeadStatus::FailedValidation(error) = &curr_bead_status {
+                    warn!(
+                        hash = %compute_block_hash(&bead.block_header, network_ref),
+                        error = %error,
+                        "Skipping persisted bead that failed validation"
+                    );
+                    continue;
+                }
                 debug!(
                     hash = ?compute_block_hash(&bead.block_header,network_ref),
                     status = ?curr_bead_status,
@@ -1542,7 +1552,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         continue;
                                     }
                                 };
-                                let (added, invalid) = (outcome.added, outcome.invalid);
+                                // A sync peer is authenticated, so beads failing validation count
+                                // against it. Gossip ignores them.
+                                let added = outcome.added;
+                                let invalid = outcome.invalid + outcome.failed_validation;
                                 // Promoted orphans also move our tips forward.
                                 let progress = added + outcome.promoted_orphans.len();
                                 let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
