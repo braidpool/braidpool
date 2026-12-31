@@ -2281,6 +2281,8 @@ pub struct Notifier {
     notification_receiver: mpsc::Receiver<NotifyCmd>,
     /// Global job store shared across all miner connections.
     pub job_store: Arc<Mutex<GlobalJobStore>>,
+    /// Previous block hash of the last broadcast template, used to set `clean_jobs` on a new tip.
+    last_prevhash: Option<BlockHash>,
 }
 ///Since the prev_block_hash received in `gbt` is in BigEndian format it must be converted to `Little endian`.
 fn _to_little_endian(hex_str: &str) -> String {
@@ -2319,6 +2321,7 @@ impl Notifier {
         Self {
             notification_receiver: notification_rx,
             job_store,
+            last_prevhash: None,
         }
     }
     ///Constructing the mining.notify template following the corrsponding attributes to be sent as a job to the downstream miner for
@@ -2608,6 +2611,8 @@ impl Notifier {
                         template_id = %template_id,
                         "Received new block template"
                     );
+                    let clean_job = self.last_prevhash != Some(template.previousblockhash);
+                    self.last_prevhash = Some(template.previousblockhash);
                     let connection_snapshot = downstream_connection_map
                         .read()
                         .await
@@ -2619,7 +2624,6 @@ impl Notifier {
                         continue;
                     }
 
-                    let clean_job = false;
                     let job_notification = match Self::construct_job_notification(
                         clean_job,
                         template.clone(),
@@ -2832,7 +2836,9 @@ impl Notifier {
 
                     // construct_job_notification is needed in both branches below for the
                     // wire fields (prevhash, coinbase1/2, etc.) even when reusing a job_id.
-                    let clean_job = false;
+                    // The miner just subscribed or reconnected, so any job it still holds is from
+                    // an earlier session and may be on an old tip.
+                    let clean_job = true;
                     let job_notification = Self::construct_job_notification(
                         clean_job,
                         latest_template.clone(),
