@@ -15,6 +15,19 @@ const ALLOWED_RPC_METHODS = new Set([
   'getblockchaininfo',
 ]);
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// Browsers always send Origin on a WebSocket upgrade, so this keeps other
+// websites open in the operator's browser from reading the API.
+export function isAllowedOrigin(origin) {
+  if (!origin) return true;
+  try {
+    return LOOPBACK_HOSTS.has(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export async function handleWebSocketConnection(ws) {
   console.log('Client connected');
   ws.send(JSON.stringify({ type: 'connection', status: 'connected' }));
