@@ -34,7 +34,8 @@ export async function callRpc(
         await new Promise((res) => setTimeout(res, delay));
       } else {
         console.error(`RPC call failed after ${retries} attempts.`);
-        throw error;
+        // axios errors carry the request config, which includes the RPC password
+        throw Object.assign(new Error(error.message), { code: error.code });
       }
     }
   }
