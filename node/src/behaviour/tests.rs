@@ -441,3 +441,38 @@ async fn test_floodsub_message_propagation() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn test_blocked_peer_cannot_connect() {
+    let (mut swarm1, _) = build_swarm();
+    let (mut swarm2, peer2) = build_swarm();
+    swarm1
+        .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+        .unwrap();
+    let addr = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = swarm1.select_next_some().await {
+            break address;
+        }
+    };
+
+    swarm1.behaviour_mut().blocked_peers.block_peer(peer2);
+    swarm2.dial(addr).unwrap();
+
+    let denied = timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                event = swarm1.select_next_some() => match event {
+                    SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer2 => {
+                        return false;
+                    }
+                    SwarmEvent::IncomingConnectionError { .. } => return true,
+                    _ => {}
+                },
+                _ = swarm2.select_next_some() => {}
+            }
+        }
+    })
+    .await
+    .expect("swarm1 saw no connection attempt");
+    assert!(denied);
+}

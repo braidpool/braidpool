@@ -1239,7 +1239,7 @@ pub async fn test_extend_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         // Provide a dummy ConnectionMapping for the test
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
@@ -1299,7 +1299,7 @@ pub async fn test_same_bead_extend() {
     let server_addr = server.local_addr().unwrap();
     let rpc_impl = RpcServerImpl::new(
         braid,
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         {
@@ -1382,7 +1382,7 @@ pub async fn test_cohort_count_rpc() {
     let server_addr = server.local_addr().unwrap();
     let rpc_impl = RpcServerImpl::new(
         braid,
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         {
@@ -1452,7 +1452,7 @@ pub async fn test_get_bead_count_cli_flow() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         {
@@ -1503,7 +1503,7 @@ pub async fn test_get_tips_cli_flow() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         {
@@ -1547,7 +1547,7 @@ pub async fn test_get_bead_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1617,7 +1617,7 @@ pub async fn test_get_cohort_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1672,7 +1672,7 @@ pub async fn test_get_genesis_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1721,7 +1721,7 @@ pub async fn test_get_parents_and_children_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1805,7 +1805,7 @@ pub async fn test_get_hwpath_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1851,7 +1851,7 @@ pub async fn test_get_hwpath_rpc_empty_braid() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1892,7 +1892,7 @@ pub async fn test_get_braid_info_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1934,7 +1934,7 @@ pub async fn test_get_node_info_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -1986,7 +1986,7 @@ pub async fn test_get_peer_info_rpc() {
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
     // --- 1. Test with no peers ---
-    let peer_manager_empty = Arc::new(tokio::sync::RwLock::new(PeerManager::new(8)));
+    let peer_manager_empty = Arc::new(tokio::sync::RwLock::new(PeerManager::default()));
     let server_empty = jsonrpsee::server::Server::builder()
         .build("127.0.0.1:0")
         .await
@@ -2021,7 +2021,7 @@ pub async fn test_get_peer_info_rpc() {
     assert_eq!(response_value_empty["connected"], 0);
 
     // --- 2. Test with one peer ---
-    let mut peer_manager_with_peers = PeerManager::new(8);
+    let mut peer_manager_with_peers = PeerManager::default();
     let peer_id = generate_peer_id();
     let peer_id_str = peer_id.to_base58();
     let peer_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
@@ -2099,7 +2099,7 @@ pub async fn test_get_miner_info_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         stratum_map,
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -2137,7 +2137,7 @@ pub async fn test_staged_transactions_rpc() {
     let server_addr = server.local_addr().unwrap();
     let rpc_impl = RpcServerImpl::new(
         braid,
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::clone(&latest_block),
         proxy_tx,
@@ -2228,7 +2228,7 @@ pub async fn test_get_ipc_stats_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -2280,7 +2280,7 @@ pub async fn test_get_ipc_stats_rpc_simple() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -2332,7 +2332,7 @@ pub async fn test_unstage_transactions_rpc_simple() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -2406,7 +2406,7 @@ pub async fn test_get_mining_info_rpc() {
     let (server_addr, _) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
@@ -2544,7 +2544,7 @@ pub async fn test_subscribe_bead_rpc() {
     let (server_addr, dashboard_events) = run_rpc_server(
         Arc::clone(&braid),
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(PeerManager::default())),
         Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,

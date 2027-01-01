@@ -11,7 +11,7 @@ use libp2p::{
     kad::{self, Mode, QueryResult},
     ping, request_response,
     swarm::SwarmEvent,
-    PeerId,
+    PeerId, Swarm,
 };
 use node::audit;
 use node::db::db_handlers::fetch_beads_in_batch;
@@ -54,6 +54,15 @@ use behaviour::{BraidPoolBehaviour, BraidPoolBehaviourEvent};
 use crate::behaviour::KADPROTOCOLNAME;
 /// Minimum number of connected peers before IBD is triggered.
 const MIN_PEERS_FOR_IBD: usize = 1;
+
+// floodsub redials anything left in its partial view, and blocking also
+// closes the peer's connections and stops it dialing back in
+fn evict_peer(swarm: &mut Swarm<BraidPoolBehaviour>, peer: PeerId) {
+    info!(peer = %peer, "Evicting peer");
+    let behaviour = swarm.behaviour_mut();
+    behaviour.bead_announce.remove_node_from_partial_view(&peer);
+    behaviour.blocked_peers.block_peer(peer);
+}
 //boot nodes peerIds
 const BOOTNODES: [&str; 1] = ["12D3KooWG9z8TziaNuYyEcc9FeUC3FTtrEf2XSnSdDpLvx4Jh2w3"];
 //dns NS
@@ -173,7 +182,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let latest_template_id_for_consumer = latest_template_id.clone();
     // Initializing the peer manager (shared between swarm and RPC server)
     // Using RwLock to allow concurrent reads (RPC server) while swarm handler can write
-    let peer_manager_arc = Arc::new(tokio::sync::RwLock::new(PeerManager::new(8)));
+    let peer_manager_arc = Arc::new(tokio::sync::RwLock::new(PeerManager::default()));
 
     //One will go into the IPC and the other will go to the `notifier`
     let (notification_tx, notification_rx) = mpsc::channel::<NotifyCmd>(1024);
@@ -1115,6 +1124,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                  continue;
                              }
                               debug!(source = ?message.source, size_bytes = %message.data.len(), "Floodsub bead received");
+                              peer_manager_arc.write().await.mark_message(&message.source);
                               match deserialize::<Bead>(&message.data) {
                                   Ok(bead) => {
                                       let outcome = {
@@ -1135,12 +1145,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                           }
                                       }
                                       if added > 0 || invalid > 0 {
-                                          let mut peer_manager = peer_manager_arc.write().await;
-                                          for _ in 0..invalid {
-                                              peer_manager.penalize_for_invalid_bead(&message.source);
+                                          let mut evict = false;
+                                          {
+                                              let mut peer_manager = peer_manager_arc.write().await;
+                                              for _ in 0..invalid {
+                                                  evict |= peer_manager.penalize_for_invalid_bead(&message.source);
+                                              }
+                                              if added > 0 && !evict {
+                                                  peer_manager.update_score(&message.source, added as f64);
+                                              }
                                           }
-                                          if added > 0 {
-                                              peer_manager.update_score(&message.source, added as f64);
+                                          if evict {
+                                              evict_peer(&mut swarm, message.source);
                                           }
                                       }
                                       if added > 0 {
@@ -1313,6 +1329,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                               request_response::Event::Message { peer, message, connection_id },
                           )) => {
                               debug!(peer = %peer, connection = ?connection_id, "Bead sync message received");
+                              peer_manager_arc.write().await.mark_message(&peer);
                               match message {
                                   request_response::Message::Request { request, channel, .. } => {
                                     // Refusing to offer beads if not synced .
@@ -1579,16 +1596,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 });
                             }
                             SyncAction::PenalizePeer { peer } => {
-                                peer_manager_arc
+                                let evict = peer_manager_arc
                                     .write()
                                     .await
                                     .penalize_for_invalid_bead(&peer);
+                                if evict {
+                                    evict_peer(&mut swarm, peer);
+                                }
                             }
                             SyncAction::DisconnectPeer { peer } => {
                                 ibd_inflight = None;
-                                if swarm.disconnect_peer_id(peer).is_err() {
-                                    warn!(peer = %peer, "disconnect_peer_id returned Err; peer may already be disconnected");
-                                }
+                                evict_peer(&mut swarm, peer);
                             }
                             SyncAction::ScheduleRetry { after } => {
                                 let sender = swarm_command_sender.clone();

@@ -2,6 +2,7 @@ use crate::bead::{Bead, BeadCodec, BeadHashes, BeadRequest, BeadResponse, BeadSy
 use crate::utils::BeadHash;
 use libp2p::floodsub;
 use libp2p::{
+    allow_block_list::{self, BlockedPeers},
     identify,
     identity::Keypair,
     kad::{self, store::MemoryStore},
@@ -42,6 +43,7 @@ pub struct BraidPoolBehaviour {
     pub ping: ping::Behaviour,
     pub bead_sync: request_response::Behaviour<BeadCodec>,
     pub bead_announce: floodsub::Floodsub,
+    pub blocked_peers: allow_block_list::Behaviour<BlockedPeers>,
 }
 /// A bead sync reply could not be sent because the peer's response channel was
 /// already closed by a timeout or a disconnect.
@@ -87,6 +89,7 @@ impl BraidPoolBehaviour {
             kademlia: kademlia_behaviour,
             bead_sync,
             bead_announce: bead_announce,
+            blocked_peers: allow_block_list::Behaviour::default(),
         };
 
         return Ok(braidpool_behaviour);
