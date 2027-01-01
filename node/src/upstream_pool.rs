@@ -271,6 +271,15 @@ pub struct UpstreamShare {
     pub share_id: crate::audit::ShareId,
 }
 
+/// Returns whether the upstream pool accepted the share
+pub fn is_share_accepted(response: &Value) -> bool {
+    match response.get("result") {
+        Some(Value::Null) => response.get("error").is_some_and(Value::is_null),
+        Some(result) => result == &json!(true),
+        None => false,
+    }
+}
+
 /// Upstream pool client that acts as a miner to the upstream pool
 pub struct UpstreamPoolClient {
     /// Upstream pool connection configuration (hostname, port, credentials)
@@ -856,15 +865,7 @@ impl UpstreamPoolClient {
                             "Received share response for {} (upstream_id={}, miner_id={})",
                             worker_name, request_id, original_request_id
                         );
-                        let accepted = if let Some(result) = msg.get("result") {
-                            if result.is_null() {
-                                msg.get("error").map_or(false, |e| e.is_null())
-                            } else {
-                                result == &json!(true)
-                            }
-                        } else {
-                            false
-                        };
+                        let accepted = is_share_accepted(&msg);
                         if accepted {
                             info!("SHARE ACCEPTED by upstream pool for {}", worker_name);
                         } else {
@@ -1841,5 +1842,21 @@ mod tests {
             .await
             .unwrap();
         assert!(client.upstream_cache.read().await.get_configure().is_some());
+    }
+
+    #[test]
+    fn test_is_share_accepted() {
+        let error = json!([21, "Job not found", null]);
+        for (response, accepted) in [
+            (json!({"id": 4, "result": true, "error": null}), true),
+            (json!({"id": 4, "result": true}), true),
+            (json!({"id": 4, "result": null, "error": null}), true),
+            (json!({"id": 4, "result": false, "error": null}), false),
+            (json!({"id": 4, "result": null, "error": error}), false),
+            (json!({"id": 4, "result": null}), false),
+            (json!({"id": 4, "error": error}), false),
+        ] {
+            assert_eq!(is_share_accepted(&response), accepted, "{}", response);
+        }
     }
 }
