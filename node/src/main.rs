@@ -391,12 +391,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             while let Some((share_id, response)) = audit_log_rx.recv().await {
                 total_shares += 1;
                 let error = response.get("error").filter(|v| !v.is_null());
-                let result_is_success = match response.get("result") {
-                    Some(val) if val.is_boolean() => val.as_bool().unwrap_or(false),
-                    Some(val) if val.is_null() => true,
-                    None => error.is_none(),
-                    _ => false,
-                };
+                let result_is_success = upstream_pool::is_share_accepted(&response);
 
                 let mut dag = audit_dag_for_audit_log.lock().await;
                 dag.update_upstream_response(&share_id, result_is_success);
