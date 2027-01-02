@@ -20,6 +20,7 @@ use node::sync::ingest_beads::ingest_beads;
 use node::sync::{RetryPolicy, SyncAction, SyncEngine, SyncEvent, SyncState, IBD_HASH_PAGE_MAX};
 use node::upstream_pool;
 use node::utils::compute_block_hash;
+use node::utils::create_keystore;
 use node::utils::resolve_datadir;
 use node::utils::BeadHash;
 use node::SwarmHandler;
@@ -852,14 +853,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             info!(path = %keystore_path.display(), "Generating new keypair");
             let keypair: Keypair = libp2p::identity::Keypair::generate_ed25519();
             let keypair_bytes = keypair.to_protobuf_encoding()?;
-            fs::write(&keystore_path, keypair_bytes)?;
-            #[cfg(unix)]
-            {
-                let mut perms = fs::metadata(&keystore_path)?.permissions();
-                perms.set_mode(0o400);
-                fs::set_permissions(&keystore_path, perms)?;
-                info!(path = %keystore_path.display(), perms = "0o400", "Set keystore permissions");
-            }
+            create_keystore(&keystore_path, &keypair_bytes)?;
             keypair
         }
     };
