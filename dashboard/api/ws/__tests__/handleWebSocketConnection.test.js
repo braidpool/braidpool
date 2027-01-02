@@ -19,6 +19,7 @@ describe('handleWebSocketConnection', () => {
       on: jest.fn((event, cb) => {
         if (event === 'message') mockWs._triggerMessage = cb;
         if (event === 'close') mockWs._triggerClose = cb;
+        if (event === 'error') mockWs._triggerError = cb;
       }),
     };
 
@@ -169,6 +170,26 @@ describe('handleWebSocketConnection', () => {
     mockWs._triggerClose();
 
     expect(console.log).toHaveBeenCalledWith('Client disconnected');
+  });
+
+  test('handles socket errors without throwing', () => {
+    const originalError = console.error;
+    console.error = jest.fn(); // Silence expected error log
+
+    handleWebSocketConnection(mockWs);
+
+    expect(mockWs.on).toHaveBeenCalledWith('error', expect.any(Function));
+    expect(() =>
+      mockWs._triggerError(
+        new RangeError('Invalid WebSocket frame: invalid opcode 3')
+      )
+    ).not.toThrow();
+    expect(console.error).toHaveBeenCalledWith(
+      'WebSocket client error:',
+      'Invalid WebSocket frame: invalid opcode 3'
+    );
+
+    console.error = originalError;
   });
 
   test('warns on disallowed method', async () => {

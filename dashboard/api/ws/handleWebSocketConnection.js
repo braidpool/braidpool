@@ -84,6 +84,13 @@ export async function handleWebSocketConnection(ws) {
     }
   });
 
+  // Without an 'error' listener, Node rethrows the event and a single
+  // malformed frame from any client crashes the whole API process.
+  // `ws` already closes the offending connection, so logging is enough.
+  ws.on('error', (err) => {
+    console.error('WebSocket client error:', err.message);
+  });
+
   ws.on('close', () => {
     console.log('Client disconnected');
   });
